@@ -166,7 +166,7 @@ export class ExportModal extends Modal {
     this.section(t("hOutput"));
     let outputInput: HTMLInputElement | null = null;
     new Setting(contentEl).setName(t("formatName")).addDropdown((d) => {
-      OUTPUT_FORMATS.forEach((f) => d.addOption(f, f));
+      for (const f of OUTPUT_FORMATS) d.addOption(f, f);
       d.setValue(this.format).onChange((v) => {
         this.format = v as OutputFormat;
         this.opts.outputPath = withExtension(this.opts.outputPath, this.format);
@@ -181,7 +181,7 @@ export class ExportModal extends Modal {
       .setName(t("engineName"))
       .setDesc(this.badge("pdfEngine"))
       .addDropdown((d) => {
-        PDF_ENGINES.forEach((e) => d.addOption(e, e));
+        for (const e of PDF_ENGINES) d.addOption(e, e);
         d.setValue(this.opts.pdfEngine).onChange((v) => ((this.opts.pdfEngine = v as PdfEngine), this.refresh()));
       });
 

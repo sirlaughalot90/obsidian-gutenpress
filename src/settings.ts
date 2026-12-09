@@ -68,7 +68,7 @@ export class GutenPressSettingTab extends PluginSettingTab {
       .setName(t("formatName"))
       .setDesc(t("formatDesc"))
       .addDropdown((d) => {
-        OUTPUT_FORMATS.forEach((f) => d.addOption(f, f));
+        for (const f of OUTPUT_FORMATS) d.addOption(f, f);
         d.setValue(s.outputFormat).onChange((v) => ((s.outputFormat = v as OutputFormat), save()));
       });
     this.text(t("outputFolderName"), t("outputFolderDesc"), s.outputFolder, (v) => ((s.outputFolder = v), save()));
@@ -76,7 +76,7 @@ export class GutenPressSettingTab extends PluginSettingTab {
       .setName(t("engineName"))
       .setDesc(t("engineDesc"))
       .addDropdown((d) => {
-        PDF_ENGINES.forEach((e) => d.addOption(e, e));
+        for (const e of PDF_ENGINES) d.addOption(e, e);
         d.setValue(s.pdfEngine).onChange((v) => ((s.pdfEngine = v as PdfEngine), save()));
       });
 

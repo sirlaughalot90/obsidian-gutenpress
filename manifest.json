@@ -1,10 +1,10 @@
 {
   "id": "gutenpress",
   "name": "GutenPress",
-  "version": "1.0.0",
   "minAppVersion": "1.5.1",
   "description": "Export notes with pandoc through a transparent dialog that shows every parameter, the exact command and a live log; wikilinks, embeds and comments are handled by an editable Lua filter.",
   "author": "Jan Schaller",
   "authorUrl": "https://github.com/sirlaughalot90",
-  "isDesktopOnly": true
+  "isDesktopOnly": true,
+  "version": "1.0.1"
 }

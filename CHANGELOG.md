@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1
+
+- Release files come with GitHub build-provenance attestations, so their origin can be verified.
+- Code cleanups from the Obsidian community review: Electron is imported instead of required, and dropdown options are filled without callbacks.
+
 ## 1.0.0
 
 First public release.

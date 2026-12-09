@@ -1,6 +1,6 @@
 {
   "name": "obsidian-gutenpress",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "description": "Export notes with pandoc through a transparent dialog that shows every parameter, the exact command and a live log; wikilinks, embeds and comments are handled by an editable Lua filter.",

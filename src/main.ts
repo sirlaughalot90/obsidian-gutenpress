@@ -7,6 +7,7 @@ import { DEFAULT_SETTINGS, GutenPressSettingTab, type GutenPressSettings } from 
 import obsidianSyntaxLua from "../assets/obsidian-syntax.lua";
 import latexAltLua from "../assets/latex-alt-compat.lua";
 import latexAltTex from "../assets/latex-alt-compat.tex";
+import { shell } from "electron";
 
 const HELPERS = {
   obsidianFilter: { file: "obsidian-syntax.lua", content: obsidianSyntaxLua },
@@ -15,14 +16,6 @@ const HELPERS = {
   // run/metadata.yaml is rewritten on every run: keep it out of vault git repositories.
   gitignore: { file: ".gitignore", content: "run/\n" },
 } as const;
-
-interface ElectronShell {
-  shell: { openPath(p: string): Promise<string>; showItemInFolder(p: string): void };
-}
-function electron(): ElectronShell {
-  // Electron is available to desktop-only plugins.
-  return require("electron") as ElectronShell;
-}
 
 export default class GutenPressPlugin extends Plugin {
   declare settings: GutenPressSettings;
@@ -114,10 +107,10 @@ export default class GutenPressPlugin extends Plugin {
   }
 
   openPath(p: string) {
-    void electron().shell.openPath(p);
+    void shell.openPath(p);
   }
 
   revealPath(p: string) {
-    electron().shell.showItemInFolder(p);
+    shell.showItemInFolder(p);
   }
 }
