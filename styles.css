@@ -1,0 +1,17 @@
+.gutenpress-modal { width: min(860px, 92vw); }
+.gutenpress-modal .setting-item { padding: 6px 0; }
+.gutenpress-wide { width: min(460px, 50vw); }
+.gutenpress-mono { font-family: var(--font-monospace); font-size: var(--font-smaller); width: min(460px, 50vw); }
+.gutenpress-hint { color: var(--text-muted); font-size: var(--font-smaller); }
+.gutenpress-command, .gutenpress-log {
+  font-family: var(--font-monospace); font-size: var(--font-smaller);
+  white-space: pre-wrap; word-break: break-all; user-select: text;
+  background: var(--background-secondary); border-radius: var(--radius-s); padding: 8px 10px;
+}
+.gutenpress-log { max-height: 280px; overflow-y: auto; }
+.gutenpress-log-cmd { color: var(--text-muted); }
+.gutenpress-log-err { color: var(--text-warning); }
+.gutenpress-problems { color: var(--text-error); font-size: var(--font-smaller); }
+.gutenpress-overwrite.is-active { color: var(--text-warning); font-weight: var(--font-semibold); padding: 4px 0; }
+.gutenpress-status { margin-top: 6px; color: var(--text-muted); }
+.gutenpress-status.is-error { color: var(--text-error); }

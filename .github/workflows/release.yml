@@ -1,0 +1,37 @@
+name: Release
+
+# Push a tag that equals the version in manifest.json (e.g. 1.0.0, no "v" prefix).
+# The workflow tests, builds and creates a draft release with the three files Obsidian installs.
+on:
+  push:
+    tags:
+      - "*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install pandoc (Ubuntu's package is too old for the mark extension)
+        run: |
+          curl -sSLo pandoc.deb https://github.com/jgm/pandoc/releases/download/3.6.4/pandoc-3.6.4-1-amd64.deb
+          sudo dpkg -i pandoc.deb
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: npm test
+      - name: Check tag matches manifest version
+        run: test "$(node -p "require('./manifest.json').version")" = "${GITHUB_REF_NAME}"
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp dist/main.js main.js
+          gh release create "${GITHUB_REF_NAME}" main.js manifest.json styles.css \
+            --draft --title "${GITHUB_REF_NAME}" --notes "See CHANGELOG.md"

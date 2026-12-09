@@ -1,0 +1,5 @@
+% latex-alt-compat.tex · GutenPress
+% Defines the graphicx key 'alt' as a no-op if the TeX distribution does not know it.
+\makeatletter
+\@ifundefined{KV@Gin@alt}{\define@key{Gin}{alt}[]{}}{}
+\makeatother
