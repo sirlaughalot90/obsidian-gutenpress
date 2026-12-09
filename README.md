@@ -13,6 +13,12 @@ exact pandoc command** that will be executed.
 - **Live command preview.** The pandoc command updates as you change options. *Copy command*
   puts it on the clipboard, including `cd` into the note's folder, so any export can be
   reproduced in a terminal or a script.
+- **Editable command.** The command field is a text box. Edit it by hand, or paste a whole
+  pandoc command line (also the copied `cd … && pandoc …` form) or just options such as
+  `--toc -V lang=de -o out.pdf`; pandoc and the note are then added and shown. Once edited,
+  the fields above no longer apply until *Reset to fields*. Only pandoc is run: pipes,
+  redirects and other programs are refused. *Save to note* stores the edited line as
+  `gutenpress.command`.
 - **Checks before the run.** Missing bibliography or CSL file, no PDF engine, unresolved
   embeds, missing pandoc-crossref: all reported in the dialog instead of as a pandoc error.
 - **Overwrite warning.** If the output file exists, the button says *Overwrite and export*.

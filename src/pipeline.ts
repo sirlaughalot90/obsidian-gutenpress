@@ -44,7 +44,9 @@ export type Problem =
   | { code: "output-missing" }
   | { code: "engine-missing"; detail: string }
   | { code: "crossref-missing" }
-  | { code: "file-missing"; detail: string };
+  | { code: "file-missing"; detail: string }
+  | { code: "manual-not-pandoc"; detail: string }
+  | { code: "manual-unsupported"; detail: string };
 
 export interface BuiltCommand {
   executable: string;
@@ -269,6 +271,96 @@ export function buildCommand(inputPath: string, o: ExportOptions, helpers: Helpe
   args.push(...parseArgumentString(o.extraArgs));
 
   return { executable: pandoc ?? (o.pandocPath.trim() || "pandoc"), args, problems };
+}
+
+// ------------------------------------------------------------------ hand-edited command
+
+export interface ManualCommand extends BuiltCommand {
+  /** Folder pandoc runs in: from a leading `cd X &&`, otherwise the note's folder. */
+  cwd: string;
+  /** Output file from -o/--output, resolved against cwd; null = pandoc writes to stdout. */
+  output: string | null;
+  /** What GutenPress added to the text (resolved pandoc path, the note as input). */
+  added: string[];
+}
+
+const OUTPUT_FLAG = /^(?:--output=|-o)(.+)$/;
+
+/**
+ * Turns the hand-edited command field into a run. Accepts
+ *   - a full command (`pandoc note.md -o x.pdf …`, also the copied `cd … && pandoc …` form,
+ *     lines continued with a backslash, # comment lines),
+ *   - or only options (`--toc -V lang=de -o x.pdf`): then pandoc and the note are prepended.
+ * Only pandoc is run; anything else is reported as a problem.
+ */
+export function parseManualCommand(raw: string, inputPath: string, pandocPath: string, defaultCwd: string): ManualCommand {
+  const problems: Problem[] = [];
+  const added: string[] = [];
+  const text = raw
+    .replace(/\\\r?\n/g, " ")
+    .split(/\r?\n/)
+    .filter((l) => !l.trim().startsWith("#"))
+    .join(" ");
+  let tokens = parseArgumentString(text);
+
+  // `cd DIR && pandoc …` → run in DIR. Any other chaining is not supported.
+  let cwd = defaultCwd;
+  const amp = tokens.lastIndexOf("&&");
+  if (amp >= 0) {
+    const head = tokens.slice(0, amp);
+    if (head.length === 2 && head[0] === "cd") cwd = path.resolve(defaultCwd, head[1]);
+    else problems.push({ code: "manual-unsupported", detail: head.join(" ") });
+    tokens = tokens.slice(amp + 1);
+  }
+  if (tokens.some((x) => ["&&", "||", "|", ";", ">", "<"].includes(x))) {
+    problems.push({ code: "manual-unsupported", detail: tokens.find((x) => ["&&", "||", "|", ";", ">", "<"].includes(x)) ?? "" });
+  }
+
+  let executable: string;
+  let args: string[];
+  const resolvedPandoc = findExecutable("pandoc", pandocPath);
+  if (tokens.length === 0 || tokens[0].startsWith("-")) {
+    // Options only: GutenPress supplies pandoc and the note.
+    args = tokens;
+    executable = resolvedPandoc ?? (pandocPath.trim() || "pandoc");
+    added.push(executable);
+    if (!resolvedPandoc) problems.push({ code: "pandoc-missing", detail: pandocPath.trim() || "pandoc" });
+  } else {
+    const first = tokens[0];
+    args = tokens.slice(1);
+    if (path.basename(first).toLowerCase().replace(/\.exe$/, "") !== "pandoc") {
+      problems.push({ code: "manual-not-pandoc", detail: first });
+      executable = first;
+    } else if (first.includes("/") || first.includes("\\")) {
+      executable = path.resolve(cwd, first);
+      if (!isExecutable(executable)) problems.push({ code: "pandoc-missing", detail: first });
+    } else {
+      // Bare `pandoc`: use the same lookup as the generated command.
+      executable = resolvedPandoc ?? first;
+      if (!resolvedPandoc) problems.push({ code: "pandoc-missing", detail: first });
+      else if (resolvedPandoc !== first) added.push(resolvedPandoc);
+    }
+  }
+
+  // Without the note as input pandoc would wait on stdin forever.
+  const mentionsInput = args.some((a) => !a.startsWith("-") && path.resolve(cwd, a) === path.resolve(inputPath));
+  if (!mentionsInput) {
+    args = [inputPath, ...args];
+    added.push(inputPath);
+  }
+
+  let output: string | null = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if ((a === "-o" || a === "--output") && i + 1 < args.length) output = args[i + 1];
+    else {
+      const m = OUTPUT_FLAG.exec(a);
+      if (m) output = m[1];
+    }
+  }
+  if (output !== null) output = output === "-" ? null : path.resolve(cwd, output);
+
+  return { executable, args, problems, cwd, output, added };
 }
 
 /**

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.0
+
+- The command field in the export dialog is editable. Change the command by hand, or paste a full pandoc command line or just options; *Reset to fields* returns to the generated command. *Save to note* stores a hand-edited command as `gutenpress.command`. Only pandoc is run; shell syntax and other programs are reported as problems.
+
 ## 1.0.1
 
 - Release files come with GitHub build-provenance attestations, so their origin can be verified.

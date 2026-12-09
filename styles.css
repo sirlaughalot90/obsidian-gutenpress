@@ -9,6 +9,9 @@
   background: var(--background-secondary); border-radius: var(--radius-s); padding: 8px 10px;
 }
 .gutenpress-log { max-height: 280px; overflow-y: auto; }
+textarea.gutenpress-command { display: block; width: 100%; resize: vertical; color: var(--text-normal); border: 1px solid var(--background-modifier-border); }
+textarea.gutenpress-command.is-manual { border-color: var(--interactive-accent); }
+.gutenpress-command-info { color: var(--text-accent); font-size: var(--font-smaller); margin-top: 4px; }
 .gutenpress-log-cmd { color: var(--text-muted); }
 .gutenpress-log-err { color: var(--text-warning); }
 .gutenpress-problems { color: var(--text-error); font-size: var(--font-smaller); }

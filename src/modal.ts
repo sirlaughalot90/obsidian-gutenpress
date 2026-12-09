@@ -8,10 +8,12 @@ import {
   PDF_ENGINES,
   buildCommand,
   buildMetadataYaml,
+  parseManualCommand,
   toShellCommand,
   withExtension,
   type BuiltCommand,
   type ExportOptions,
+  type ManualCommand,
   type OutputFormat,
   type PdfEngine,
 } from "./pipeline";
@@ -38,8 +40,12 @@ export class ExportModal extends Modal {
   private embeds: Record<string, string> = {};
   private unresolvedEmbeds: string[] = [];
   private yamlRefTitle: string | null = null;
+  /** Hand-edited command line; null = the command follows the fields. */
+  private manual: string | null = null;
 
-  private commandEl!: HTMLElement;
+  private commandEl!: HTMLTextAreaElement;
+  private commandInfoEl!: HTMLElement;
+  private resetBtn!: HTMLButtonElement;
   private problemsEl!: HTMLElement;
   private overwriteEl!: HTMLElement;
   private runBtn!: HTMLButtonElement;
@@ -122,6 +128,8 @@ export class ExportModal extends Modal {
       o.outputPath = this.defaultOutput;
     }
 
+    if (typeof note.command === "string" && note.command.trim()) this.manual = note.command;
+
     // Embeds via Obsidian's own link resolution (finds files anywhere in the vault).
     for (const e of cache?.embeds ?? []) {
       const dest = this.app.metadataCache.getFirstLinkpathDest(getLinkpath(e.link), this.file.path);
@@ -149,6 +157,16 @@ export class ExportModal extends Modal {
       { ...this.plugin.helperPaths(), metadataFile: this.metadataContent() ? this.metadataPath() : null },
       this.noteDir
     );
+  }
+
+  /** What actually runs: the hand-edited line if there is one, else the generated command. */
+  private effective(): ManualCommand {
+    if (this.manual !== null) {
+      return parseManualCommand(this.manual, this.inputAbs, this.opts.pandocPath, this.noteDir);
+    }
+    const cmd = this.command();
+    const out = this.opts.outputPath.trim();
+    return { ...cmd, cwd: this.noteDir, output: out ? path.resolve(this.noteDir, out) : null, added: [] };
   }
 
   // ---------------------------------------------------------------- UI
@@ -229,10 +247,25 @@ export class ExportModal extends Modal {
 
     // command
     this.section(t("hCommand"));
+    contentEl.createDiv({ cls: "gutenpress-hint", text: t("commandEditHint") });
+    this.commandEl = contentEl.createEl("textarea", { cls: "gutenpress-command" });
+    this.commandEl.rows = 6;
+    this.commandEl.spellcheck = false;
+    this.commandEl.addEventListener("input", () => {
+      this.manual = this.commandEl.value;
+      this.refresh();
+    });
+    this.commandInfoEl = contentEl.createDiv({ cls: "gutenpress-command-info" });
     this.problemsEl = contentEl.createDiv({ cls: "gutenpress-problems" });
-    this.commandEl = contentEl.createEl("pre", { cls: "gutenpress-command" });
 
     const buttons = new Setting(contentEl);
+    buttons.addButton((b) => {
+      this.resetBtn = b.buttonEl;
+      b.setButtonText(t("commandReset")).onClick(() => {
+        this.manual = null;
+        this.refresh();
+      });
+    });
     buttons.addButton((b) =>
       b.setButtonText(t("copyCommand")).onClick(async () => {
         await navigator.clipboard.writeText(this.shellCommandForCopy());
@@ -307,6 +340,7 @@ export class ExportModal extends Modal {
   }
 
   private shellCommandForCopy(): string {
+    if (this.manual !== null) return this.manual;
     const cmd = this.command();
     const meta = this.metadataContent();
     const lines: string[] = [];
@@ -320,14 +354,22 @@ export class ExportModal extends Modal {
   }
 
   private refresh() {
-    const cmd = this.command();
-    this.commandEl.setText(toShellCommand(cmd, this.noteDir));
+    const cmd = this.effective();
+    // Never overwrite what the user is typing; follow the fields only while not hand-edited.
+    if (this.manual === null) this.commandEl.value = toShellCommand(cmd, this.noteDir);
+    this.commandEl.toggleClass("is-manual", this.manual !== null);
+    this.resetBtn.toggle(this.manual !== null);
+    this.commandInfoEl.empty();
+    if (this.manual !== null) {
+      this.commandInfoEl.createDiv({ text: t("commandManual") });
+      if (cmd.added.length) this.commandInfoEl.createDiv({ text: t("commandAdded", cmd.added.join(", ")) });
+    }
 
     this.problemsEl.empty();
     for (const p of cmd.problems) this.problemsEl.createDiv({ text: "⚠ " + problemText(p) });
 
-    const out = this.opts.outputPath.trim();
-    const exists = out !== "" && existsSync(path.resolve(this.noteDir, out));
+    const out = cmd.output;
+    const exists = out !== null && existsSync(out);
     this.overwriteEl.setText(exists ? t("overwriteWarning", path.basename(out)) : "");
     this.overwriteEl.toggleClass("is-active", exists);
     if (!this.running) {
@@ -352,21 +394,23 @@ export class ExportModal extends Modal {
       const rel = path.relative(this.noteDir, this.opts.outputPath.trim());
       diff.output = rel.startsWith("..") || path.isAbsolute(rel) ? this.opts.outputPath.trim() : rel;
     }
+    if (this.manual !== null) diff.command = this.manual;
     await this.app.fileManager.processFrontMatter(this.file, (fm: Record<string, unknown>) => {
       if (Object.keys(diff).length === 0) delete fm.gutenpress;
       else fm.gutenpress = diff;
     });
-    new Notice(Object.keys(diff).length === 0 ? t("savedNone") : t("savedKeys", Object.keys(diff).join(", ")));
+    const keys = Object.keys(diff).map((k) => (k === "command" ? t("savedCommand") : k));
+    new Notice(keys.length === 0 ? t("savedNone") : t("savedKeys", keys.join(", ")));
   }
 
   private async run() {
     if (this.running) return;
-    const cmd = this.command();
+    const cmd = this.effective();
     if (cmd.problems.length > 0) return;
 
-    const out = path.resolve(this.noteDir, this.opts.outputPath.trim());
+    const out = cmd.output;
     this.statusEl.removeClass("is-error");
-    if (!existsSync(path.dirname(out))) {
+    if (out !== null && !existsSync(path.dirname(out))) {
       this.statusEl.setText(t("outputDirMissing", path.dirname(out)));
       this.statusEl.addClass("is-error");
       return;
@@ -385,14 +429,14 @@ export class ExportModal extends Modal {
     this.logEl.empty();
     this.logEl.show();
     this.resultEl.empty();
-    this.logEl.createSpan({ cls: "gutenpress-log-cmd", text: "$ " + toShellCommand(cmd, this.noteDir) + "\n\n" });
+    this.logEl.createSpan({ cls: "gutenpress-log-cmd", text: "$ " + toShellCommand(cmd, cmd.cwd) + "\n\n" });
     this.statusEl.setText(t("running"));
     this.runBtn.disabled = true;
     this.runBtn.setText(t("runningButton"));
     this.cancelBtn.show();
 
     let gotOutput = false;
-    this.running = runPandoc(cmd.executable, cmd.args, this.noteDir, (chunk, stream) => {
+    this.running = runPandoc(cmd.executable, cmd.args, cmd.cwd, (chunk, stream) => {
       gotOutput = true;
       this.logEl.createSpan({ text: chunk, cls: stream === "stderr" ? "gutenpress-log-err" : "" });
       this.logEl.scrollTop = this.logEl.scrollHeight;
@@ -408,10 +452,12 @@ export class ExportModal extends Modal {
     } else if (r.cancelled) {
       this.statusEl.setText(t("cancelledAfter", secs));
     } else if (r.exitCode === 0) {
-      this.statusEl.setText(t("doneIn", secs, out));
-      new Setting(this.resultEl)
-        .addButton((b) => b.setButtonText(t("open")).onClick(() => this.plugin.openPath(out)))
-        .addButton((b) => b.setButtonText(t("reveal")).onClick(() => this.plugin.revealPath(out)));
+      this.statusEl.setText(t("doneIn", secs, out ?? "stdout"));
+      if (out !== null) {
+        new Setting(this.resultEl)
+          .addButton((b) => b.setButtonText(t("open")).onClick(() => this.plugin.openPath(out)))
+          .addButton((b) => b.setButtonText(t("reveal")).onClick(() => this.plugin.revealPath(out)));
+      }
       if (!gotOutput) this.logEl.createSpan({ text: t("noOutput") });
     } else {
       this.statusEl.setText(t("failedExit", String(r.exitCode ?? r.signal), secs));

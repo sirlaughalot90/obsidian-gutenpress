@@ -69,6 +69,11 @@ const en = {
   altToggle: "LaTeX alt compatibility (old TeX distributions only)",
   inputFormatToggle: "Input format (--from)",
   filtersInline: " · one filter per line, .lua → --lua-filter",
+  commandEditHint: "Editable: change the command by hand or paste a whole pandoc command line or just options (e.g. --toc -V lang=de -o out.pdf).",
+  commandManual: "Edited by hand – the fields above no longer apply until you reset.",
+  commandAdded: "Added for the run: {0}",
+  commandReset: "Reset to fields",
+  savedCommand: "command (hand-edited)",
   copyCommand: "Copy command",
   commandCopied: "Pandoc command copied (including cd into the note's folder).",
   saveToNote: "Save to note",
@@ -96,6 +101,8 @@ const en = {
   "problem:engine-missing": "No PDF engine found ({0}). Install e.g. tectonic, TeX Live or MiKTeX.",
   "problem:crossref-missing": "Pandoc-crossref not found.",
   "problem:file-missing": "File not found: {0}",
+  "problem:manual-not-pandoc": "Only pandoc can be run, not {0}.",
+  "problem:manual-unsupported": "Shell syntax not supported: {0}. Only an optional cd DIR && before pandoc is allowed.",
 };
 
 type Key = keyof typeof en;
@@ -164,6 +171,11 @@ const de: Record<Key, string> = {
   altToggle: "LaTeX-Alt-Kompatibilität (nur alte TeX-Distributionen)",
   inputFormatToggle: "Eingabeformat (--from)",
   filtersInline: " · ein Filter pro Zeile, .lua → --lua-filter",
+  commandEditHint: "Editierbar: Befehl von Hand ändern oder eine ganze pandoc-Kommandozeile bzw. nur Optionen hineinkopieren (z. B. --toc -V lang=de -o out.pdf).",
+  commandManual: "Von Hand bearbeitet – die Felder oben wirken erst wieder nach dem Zurücksetzen.",
+  commandAdded: "Für den Lauf ergänzt: {0}",
+  commandReset: "Auf Felder zurücksetzen",
+  savedCommand: "command (von Hand bearbeitet)",
   copyCommand: "Befehl kopieren",
   commandCopied: "Pandoc-Befehl kopiert (inkl. cd in den Notizordner).",
   saveToNote: "In Notiz speichern",
@@ -190,6 +202,8 @@ const de: Record<Key, string> = {
   "problem:engine-missing": "Keine PDF-Engine gefunden ({0}). Z. B. tectonic, TeX Live oder MiKTeX installieren.",
   "problem:crossref-missing": "Pandoc-crossref nicht gefunden.",
   "problem:file-missing": "Datei nicht gefunden: {0}",
+  "problem:manual-not-pandoc": "Ausgeführt wird nur pandoc, nicht {0}.",
+  "problem:manual-unsupported": "Shell-Syntax wird nicht unterstützt: {0}. Erlaubt ist nur ein vorangestelltes cd ORDNER &&.",
 };
 
 function dict(): Record<Key, string> {

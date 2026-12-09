@@ -10,6 +10,7 @@ import {
   buildMetadataYaml,
   parseArgumentString,
   parseFilters,
+  parseManualCommand,
   findExecutable,
   shellQuote,
   withExtension,
@@ -91,6 +92,37 @@ test("relative paths are checked against the note folder", () => {
   writeFileSync(path.join(dir, "refs.bib"), "");
   const cmd = buildCommand(path.join(dir, "n.md"), opts({ bibliography: "refs.bib" }), helpers, dir);
   assert.ok(!cmd.problems.some((p) => p.code === "file-missing"));
+});
+
+test("hand-edited command: copied form, continuation lines, comments", () => {
+  const raw = "# my config\ncd /notes && pandoc /notes/a.md \\\n  --toc -o out.pdf";
+  const m = parseManualCommand(raw, "/notes/a.md", "", "/elsewhere");
+  assert.equal(m.cwd, "/notes");
+  assert.deepEqual(m.args, ["/notes/a.md", "--toc", "-o", "out.pdf"]);
+  assert.equal(m.output, "/notes/out.pdf");
+  assert.ok(!m.added.includes("/notes/a.md"));
+});
+
+test("hand-edited command: options only get pandoc and the note prepended", () => {
+  const m = parseManualCommand("--toc --output=x.docx -V lang=de", "/notes/a.md", "", "/notes");
+  assert.deepEqual(m.args, ["/notes/a.md", "--toc", "--output=x.docx", "-V", "lang=de"]);
+  assert.equal(m.output, "/notes/x.docx");
+  assert.ok(m.added.includes("/notes/a.md"));
+  assert.equal(parseManualCommand("-oy.html", "/n/a.md", "", "/n").output, "/n/y.html");
+  assert.equal(parseManualCommand("--toc", "/n/a.md", "", "/n").output, null);
+});
+
+test("hand-edited command: relative input counts as the note", () => {
+  const m = parseManualCommand("pandoc a.md -o b.pdf", "/notes/a.md", "", "/notes");
+  assert.deepEqual(m.args, ["a.md", "-o", "b.pdf"]);
+  assert.deepEqual(m.added.filter((x) => x.endsWith("a.md")), []);
+});
+
+test("hand-edited command: only pandoc, no shell tricks", () => {
+  const codes = (raw: string) => parseManualCommand(raw, "/n/a.md", "", "/n").problems.map((p) => p.code);
+  assert.ok(codes("rm -rf x").includes("manual-not-pandoc"));
+  assert.ok(codes("pandoc a.md | tee x").includes("manual-unsupported"));
+  assert.ok(codes("echo hi && pandoc a.md").includes("manual-unsupported"));
 });
 
 test("helpers", () => {
