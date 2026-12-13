@@ -9,7 +9,7 @@ DEST="$VAULT/.obsidian/plugins/gutenpress"
 npm --prefix "$ROOT" run build
 mkdir -p "$DEST"
 cp "$ROOT/dist/main.js" "$ROOT/manifest.json" "$ROOT/styles.css" "$DEST/"
-for f in obsidian-syntax.lua latex-alt-compat.lua latex-alt-compat.tex; do
+for f in obsidian-syntax.lua latex-alt-compat.lua latex-alt-compat.tex latex-header.lua; do
   [[ -e "$DEST/$f" ]] || cp "$ROOT/assets/$f" "$DEST/$f"
 done
 [[ -e "$DEST/.gitignore" ]] || printf 'run/\n' > "$DEST/.gitignore"

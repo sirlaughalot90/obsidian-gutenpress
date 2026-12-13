@@ -1,13 +1,17 @@
 import { App, Modal, Notice, Setting, TFile, getLinkpath, normalizePath } from "obsidian";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import type GutenPressPlugin from "./main";
 import { problemText, t } from "./i18n";
 import {
   OUTPUT_FORMATS,
   PDF_ENGINES,
+  YAML_KEYS,
+  applies,
   buildCommand,
   buildMetadataYaml,
+  needsHeaderFilter,
+  parseLatexLines,
   parseManualCommand,
   toShellCommand,
   withExtension,
@@ -16,7 +20,9 @@ import {
   type ManualCommand,
   type OutputFormat,
   type PdfEngine,
+  type YamlValues,
 } from "./pipeline";
+import { ADVANCED, CITATION, FORMAT, LATE_FILTERS, PAGE, PROCESSING, STRUCTURE, addControl, fieldDesc, fieldName, type Field as SwitchField } from "./fields";
 import { runPandoc, type RunHandle } from "./runner";
 import type { GutenPressSettings } from "./settings";
 
@@ -27,6 +33,7 @@ type Field = keyof ExportOptions;
 const NOTE_KEYS: Field[] = [
   "inputFormat", "pdfEngine", "obsidianSyntax", "latexAltCompat", "crossRefEnabled", "crossRefPath",
   "citeproc", "bibliography", "csl", "referenceSectionTitle", "filters", "extraArgs", "pandocPath",
+  ...[...STRUCTURE, ...PAGE, ...CITATION, ...FORMAT, ...PROCESSING, LATE_FILTERS, ...ADVANCED].map((f) => f.key),
 ];
 
 export class ExportModal extends Modal {
@@ -42,6 +49,11 @@ export class ExportModal extends Modal {
   private yamlRefTitle: string | null = null;
   /** Hand-edited command line; null = the command follows the fields. */
   private manual: string | null = null;
+  /** What the note's YAML sets itself; not repeated on the command line. */
+  private yaml: YamlValues = {};
+  /** Rows of options that only work for some output formats. */
+  private rows: Array<[Field, Setting]> = [];
+  private sections: Array<[HTMLElement, Field[]]> = [];
 
   private commandEl!: HTMLTextAreaElement;
   private commandInfoEl!: HTMLElement;
@@ -88,20 +100,57 @@ export class ExportModal extends Modal {
       csl: s.csl,
       referenceSectionTitle: s.referenceSectionTitle,
       filters: s.filters,
+      filtersAfterCiteproc: s.filtersAfterCiteproc,
       extraArgs: s.extraArgs,
+      toc: s.toc,
+      tocDepth: s.tocDepth,
+      numberSections: s.numberSections,
+      topLevelDivision: s.topLevelDivision,
+      papersize: s.papersize,
+      geometry: s.geometry,
+      fontsize: s.fontsize,
+      documentclass: s.documentclass,
+      linestretch: s.linestretch,
+      lang: s.lang,
+      colorlinks: s.colorlinks,
+      latexPackages: s.latexPackages,
+      linkCitations: s.linkCitations,
+      referenceDoc: s.referenceDoc,
+      embedResources: s.embedResources,
+      css: s.css,
+      template: s.template,
+      defaultsFile: s.defaultsFile,
+      resourcePath: s.resourcePath,
+      verbose: s.verbose,
     };
     for (const k of Object.keys(o) as Field[]) this.origin[k] = "default";
 
     // pandoc's own YAML fields. We pass them explicitly so the command is complete
     // (a --bibliography on the command line would otherwise override the YAML).
+    // bibliography may be a list; it becomes one file per line.
     for (const key of ["bibliography", "csl"] as const) {
-      const v = fm[key];
-      if (typeof v === "string" && v.trim()) {
-        o[key] = path.isAbsolute(v) ? v : path.join(this.noteDir, v);
-        this.origin[key] = "yaml";
-      }
+      const raw = fm[key];
+      const list = (Array.isArray(raw) ? raw : [raw]).filter((v): v is string => typeof v === "string" && v.trim() !== "");
+      if (list.length === 0 || (key === "csl" && list.length > 1)) continue;
+      o[key] = list.map((v) => (path.isAbsolute(v) ? v : path.join(this.noteDir, v))).join("\n");
+      this.origin[key] = "yaml";
     }
     if (typeof fm["reference-section-title"] === "string") this.yamlRefTitle = fm["reference-section-title"];
+
+    this.yaml = {};
+    for (const [k, key] of Object.entries(YAML_KEYS) as Array<[keyof YamlValues, string]>) {
+      const raw = fm[key];
+      let v: string | boolean;
+      if (typeof o[k] === "boolean") {
+        if (typeof raw !== "boolean") continue;
+        v = raw;
+      } else if (typeof raw === "string" || typeof raw === "number") v = String(raw);
+      else if (Array.isArray(raw)) v = raw.join(",");
+      else continue;
+      this.yaml[k] = v;
+      Object.assign(o, { [k]: v });
+      this.origin[k] = "yaml";
+    }
 
     // GutenPress values stored in this note.
     for (const k of NOTE_KEYS) {
@@ -147,7 +196,17 @@ export class ExportModal extends Modal {
   private metadataContent(): string | null {
     const title = this.opts.citeproc ? this.opts.referenceSectionTitle : null;
     const embeds = this.opts.obsidianSyntax ? this.embeds : {};
-    return buildMetadataYaml(title, embeds);
+    return buildMetadataYaml(title, embeds, this.headerBlocks());
+  }
+
+  private headerBlocks(): string[] {
+    if (!needsHeaderFilter(this.opts)) return [];
+    const blocks = parseLatexLines(this.opts.latexPackages);
+    if (this.opts.latexAltCompat && applies("latexAltCompat", this.opts.outputPath)) {
+      const file = this.plugin.helperPaths().latexAltHeader;
+      if (existsSync(file)) blocks.push(readFileSync(file, "utf8"));
+    }
+    return blocks.length ? [blocks.join("\n")] : [];
   }
 
   private command(): BuiltCommand {
@@ -155,7 +214,8 @@ export class ExportModal extends Modal {
       this.inputAbs,
       this.opts,
       { ...this.plugin.helperPaths(), metadataFile: this.metadataContent() ? this.metadataPath() : null },
-      this.noteDir
+      this.noteDir,
+      this.yaml
     );
   }
 
@@ -176,6 +236,8 @@ export class ExportModal extends Modal {
     const { contentEl, modalEl } = this;
     modalEl.addClass("gutenpress-modal");
     contentEl.empty();
+    this.rows = [];
+    this.sections = [];
     this.setTitle(`GutenPress · ${this.file.basename}`);
 
     contentEl.createEl("p", { cls: "gutenpress-hint", text: t("dialogHint") });
@@ -203,10 +265,14 @@ export class ExportModal extends Modal {
         d.setValue(this.opts.pdfEngine).onChange((v) => ((this.opts.pdfEngine = v as PdfEngine), this.refresh()));
       });
 
+    this.switchSection(t("hStructure"), STRUCTURE);
+    this.switchSection(t("hPage"), PAGE);
+    this.switchSection(t("hFormat"), FORMAT);
+
     // citations
     this.section(t("hCitations"));
     this.toggleField(t("citeprocName"), "citeproc");
-    this.textField(t("bibName"), "bibliography");
+    this.areaField(t("bibName"), "bibliography", t("bibInline"));
     this.textField(t("cslName"), "csl");
     this.textField(
       t("refTitleName"),
@@ -214,6 +280,8 @@ export class ExportModal extends Modal {
       undefined,
       this.yamlRefTitle !== null ? t("refTitleYamlWins", this.yamlRefTitle) : undefined
     );
+
+    CITATION.forEach((f) => this.switchField(f));
 
     // processing
     this.section(t("hProcessing"));
@@ -229,19 +297,15 @@ export class ExportModal extends Modal {
         .onClick(() => this.plugin.openPath(this.plugin.helperPaths().obsidianFilter))
     );
     this.toggleField(t("crossrefName"), "crossRefEnabled");
-    this.toggleField(t("altToggle"), "latexAltCompat");
+    this.rows.push(["latexAltCompat", this.toggleField(t("altToggle"), "latexAltCompat")]);
     this.textField(t("inputFormatToggle"), "inputFormat");
+    PROCESSING.forEach((f) => this.switchField(f));
 
     // advanced
     this.section(t("hAdvanced"));
-    new Setting(contentEl)
-      .setName(t("filtersName"))
-      .setDesc(this.badge("filters") + t("filtersInline"))
-      .addTextArea((ta) => {
-        ta.setValue(this.opts.filters).onChange((v) => ((this.opts.filters = v), this.refresh()));
-        ta.inputEl.rows = 3;
-        ta.inputEl.addClass("gutenpress-mono");
-      });
+    this.areaField(t("filtersName"), "filters", t("filtersInline"));
+    this.switchField(LATE_FILTERS);
+    ADVANCED.forEach((f) => this.switchField(f));
     this.textField(t("extraArgsName"), "extraArgs");
     this.textField(t("pandocName"), "pandocPath");
 
@@ -308,6 +372,21 @@ export class ExportModal extends Modal {
     new Setting(this.contentEl).setHeading().setName(title);
   }
 
+  private switchSection(title: string, fields: SwitchField[]) {
+    const heading = new Setting(this.contentEl).setHeading().setName(title);
+    this.sections.push([heading.settingEl, fields.map((f) => f.key)]);
+    fields.forEach((f) => this.switchField(f));
+  }
+
+  private switchField(f: SwitchField) {
+    const row = new Setting(this.contentEl).setName(fieldName(f.key)).setDesc(this.badge(f.key) + " · " + fieldDesc(f.key));
+    addControl(row, f, this.opts[f.key], (v) => {
+      Object.assign(this.opts, { [f.key]: v });
+      this.refresh();
+    });
+    this.rows.push([f.key, row]);
+  }
+
   private badge(field: Field): string {
     const o = this.origin[field] ?? "default";
     return o === "yaml" ? t("originYaml") : o === "note" ? t("originNote") : t("originDefault");
@@ -324,6 +403,20 @@ export class ExportModal extends Modal {
         });
         tc.inputEl.addClass("gutenpress-wide");
         capture?.(tc.inputEl);
+      });
+  }
+
+  private areaField(name: string, field: Field, extraDesc: string) {
+    return new Setting(this.contentEl)
+      .setName(name)
+      .setDesc(this.badge(field) + extraDesc)
+      .addTextArea((ta) => {
+        ta.setValue(String(this.opts[field])).onChange((v) => {
+          (this.opts[field] as string) = v;
+          this.refresh();
+        });
+        ta.inputEl.rows = 2;
+        ta.inputEl.addClass("gutenpress-mono");
       });
   }
 
@@ -354,6 +447,9 @@ export class ExportModal extends Modal {
   }
 
   private refresh() {
+    const target = this.opts.outputPath;
+    for (const [field, row] of this.rows) row.settingEl.toggle(applies(field, target));
+    for (const [heading, fields] of this.sections) heading.toggle(fields.some((f) => applies(f, target)));
     const cmd = this.effective();
     // Never overwrite what the user is typing; follow the fields only while not hand-edited.
     if (this.manual === null) this.commandEl.value = toShellCommand(cmd, this.noteDir);
@@ -386,6 +482,11 @@ export class ExportModal extends Modal {
     const s = this.plugin.settings as unknown as Record<string, unknown>;
     const diff: Record<string, unknown> = {};
     for (const k of NOTE_KEYS) {
+      const fromYaml = this.yaml[k as keyof YamlValues];
+      if (fromYaml !== undefined) {
+        if (this.opts[k] !== fromYaml) diff[k] = this.opts[k];
+        continue;
+      }
       if (this.origin[k] === "yaml") continue; // stays in the note's pandoc field
       if (this.opts[k] !== s[k]) diff[k] = this.opts[k];
     }

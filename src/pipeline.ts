@@ -27,7 +27,87 @@ export interface ExportOptions {
   csl: string;
   referenceSectionTitle: string;
   filters: string;
+  filtersAfterCiteproc: string;
   extraArgs: string;
+  // Switches for single pandoc flags. false / "" means "pass nothing".
+  toc: boolean;
+  tocDepth: string;
+  numberSections: boolean;
+  topLevelDivision: string;
+  papersize: string;
+  geometry: string;
+  fontsize: string;
+  documentclass: string;
+  linestretch: string;
+  lang: string;
+  colorlinks: boolean;
+  latexPackages: string;
+  linkCitations: boolean;
+  referenceDoc: string;
+  embedResources: boolean;
+  css: string;
+  template: string;
+  defaultsFile: string;
+  resourcePath: string;
+  verbose: boolean;
+}
+
+/** Option → key in the note's YAML that pandoc reads by itself. */
+export const YAML_KEYS = {
+  toc: "toc",
+  tocDepth: "toc-depth",
+  numberSections: "numbersections",
+  papersize: "papersize",
+  geometry: "geometry",
+  fontsize: "fontsize",
+  documentclass: "documentclass",
+  linestretch: "linestretch",
+  lang: "lang",
+  colorlinks: "colorlinks",
+  linkCitations: "link-citations",
+} as const satisfies Partial<Record<keyof ExportOptions, string>>;
+
+/** Values the note's YAML already sets, keyed by option. */
+export type YamlValues = Partial<Record<keyof typeof YAML_KEYS, string | boolean>>;
+
+export type TargetKind = "latex" | "office" | "html" | "other";
+
+export function targetKind(outputPath: string): TargetKind {
+  switch (path.extname(outputPath.trim()).toLowerCase()) {
+    case ".pdf":
+    case ".tex":
+      return "latex";
+    case ".docx":
+    case ".odt":
+      return "office";
+    case ".html":
+    case ".htm":
+      return "html";
+    default:
+      return "other";
+  }
+}
+
+/** Options that only work for some outputs; everything not listed works for all. */
+export const APPLIES_TO: Partial<Record<keyof ExportOptions, TargetKind[]>> = {
+  toc: ["latex", "office", "html"],
+  tocDepth: ["latex", "office", "html"],
+  topLevelDivision: ["latex", "office"],
+  papersize: ["latex"],
+  geometry: ["latex"],
+  fontsize: ["latex"],
+  documentclass: ["latex"],
+  linestretch: ["latex"],
+  colorlinks: ["latex"],
+  latexPackages: ["latex"],
+  latexAltCompat: ["latex"],
+  referenceDoc: ["office"],
+  embedResources: ["html"],
+  css: ["html"],
+};
+
+export function applies(field: keyof ExportOptions, outputPath: string): boolean {
+  return APPLIES_TO[field]?.includes(targetKind(outputPath)) ?? true;
 }
 
 /** Helper files provided by the plugin (all visible in the plugin folder). */
@@ -35,6 +115,8 @@ export interface HelperFiles {
   obsidianFilter: string;
   latexAltFilter: string;
   latexAltHeader: string;
+  /** Lua filter that appends LaTeX lines to the note's header-includes. */
+  headerFilter: string;
   /** YAML file with reference title and resolved embeds; null = not needed. */
   metadataFile: string | null;
 }
@@ -134,8 +216,11 @@ export function parseFilters(raw: string): string[] {
     .filter((s) => s.length > 0 && !s.startsWith("#"));
 }
 
-/** Shell-like splitting of the free-form arguments (single/double quotes, backslash). */
-export function parseArgumentString(raw: string): string[] {
+/**
+ * Shell-like splitting of the free-form arguments (single/double quotes, backslash).
+ * On Windows a backslash is a path separator, not an escape: C:\Users\x stays intact.
+ */
+export function parseArgumentString(raw: string, windows = IS_WIN): string[] {
   const result: string[] = [];
   let current = "";
   let inSingle = false;
@@ -150,7 +235,7 @@ export function parseArgumentString(raw: string): string[] {
       hasToken = true;
       continue;
     }
-    if (ch === "\\" && !inSingle) {
+    if (ch === "\\" && !inSingle && !windows) {
       escaping = true;
       continue;
     }
@@ -180,16 +265,22 @@ export function parseArgumentString(raw: string): string[] {
   return result;
 }
 
-/** Quoting for display/copy as a shell command (POSIX single quotes; PowerShell-compatible enough). */
-export function shellQuote(value: string): string {
-  const safe = IS_WIN ? /^[A-Za-z0-9_@%+=:,./\\-]+$/ : /^[A-Za-z0-9_@%+=:,./-]+$/;
+/**
+ * Quoting for display/copy as a shell command: POSIX single quotes, on Windows double quotes
+ * (PowerShell and cmd; Windows paths cannot contain a double quote, but may contain ').
+ * parseArgumentString reads both forms back.
+ */
+export function shellQuote(value: string, windows = IS_WIN): string {
+  const safe = windows ? /^[A-Za-z0-9_@%+=:,./\\-]+$/ : /^[A-Za-z0-9_@%+=:,./-]+$/;
   if (value !== "" && safe.test(value)) return value;
+  if (windows && !value.includes('"')) return '"' + value + '"';
   return "'" + value.replace(/'/g, "'\\''") + "'";
 }
 
-export function toShellCommand(cmd: { executable: string; args: string[] }, cwd?: string): string {
-  const line = [cmd.executable, ...cmd.args].map(shellQuote).join(" ");
-  return cwd ? `cd ${shellQuote(cwd)} && ${line}` : line;
+export function toShellCommand(cmd: { executable: string; args: string[] }, cwd?: string, windows = IS_WIN): string {
+  const q = (v: string) => shellQuote(v, windows);
+  const line = [cmd.executable, ...cmd.args].map(q).join(" ");
+  return cwd ? `cd ${q(cwd)} && ${line}` : line;
 }
 
 function containsCrossRef(filters: string[], resolved: string): boolean {
@@ -205,27 +296,45 @@ function containsCrossRef(filters: string[], resolved: string): boolean {
 /**
  * Builds the pandoc arguments. The order matters because pandoc applies filters and
  * citeproc in command-line order:
- *   1. Obsidian syntax filter (comments are gone before anything else sees them)
- *   2. LaTeX alt compatibility
- *   3. pandoc-crossref
- *   4. user filters
- *   5. citeproc
- *   6. metadata file, then free-form arguments last (they may extend everything above)
+ *   1. defaults file (first, so that every switch below overrides it)
+ *   2. Obsidian syntax filter (comments are gone before anything else sees them)
+ *   3. LaTeX header lines, LaTeX alt compatibility
+ *   4. pandoc-crossref
+ *   5. user filters
+ *   6. citeproc, then the filters that need its result
+ *   7. metadata file, then free-form arguments last (they may extend everything above)
  *
  * `cwd` is the note's folder: pandoc runs there, so relative paths are checked against it.
+ * `yaml` holds what the note's YAML already says; such values are not repeated, because
+ * -V and -M would override the note.
  */
-export function buildCommand(inputPath: string, o: ExportOptions, helpers: HelperFiles, cwd = path.dirname(inputPath)): BuiltCommand {
+export function buildCommand(
+  inputPath: string,
+  o: ExportOptions,
+  helpers: HelperFiles,
+  cwd = path.dirname(inputPath),
+  yaml: YamlValues = {}
+): BuiltCommand {
   const problems: Problem[] = [];
   const args: string[] = [];
   const exists = (p: string) => existsSync(path.resolve(cwd, p));
+  const file = (flag: string, value: string) => {
+    args.push(flag, value);
+    if (!exists(value)) problems.push({ code: "file-missing", detail: value });
+  };
 
   const pandoc = findExecutable("pandoc", o.pandocPath);
   if (!pandoc) problems.push({ code: "pandoc-missing", detail: o.pandocPath.trim() || "pandoc" });
 
   const output = o.outputPath.trim();
   if (!output) problems.push({ code: "output-missing" });
+  const kind = targetKind(output);
+  const on = (k: keyof ExportOptions) => applies(k, output);
+  /** Trimmed value of a text option, "" if it does not apply to this output. */
+  const val = (k: keyof ExportOptions) => (on(k) ? String(o[k]).trim() : "");
 
   args.push(inputPath);
+  if (val("defaultsFile")) file("--defaults", val("defaultsFile"));
   if (o.inputFormat.trim()) args.push("--from", o.inputFormat.trim());
   if (output) args.push("--output", output);
 
@@ -238,16 +347,11 @@ export function buildCommand(inputPath: string, o: ExportOptions, helpers: Helpe
 
   if (o.obsidianSyntax) args.push("--lua-filter", helpers.obsidianFilter);
 
-  if (pdf && o.latexAltCompat) {
-    args.push("--include-in-header", helpers.latexAltHeader);
-    args.push("--lua-filter", helpers.latexAltFilter);
-  }
+  if (needsHeaderFilter(o)) args.push("--lua-filter", helpers.headerFilter);
+  if (pdf && o.latexAltCompat) args.push("--lua-filter", helpers.latexAltFilter);
 
-  const bib = o.bibliography.trim();
-  if (bib) {
-    args.push("--bibliography", bib);
-    if (!exists(bib)) problems.push({ code: "file-missing", detail: bib });
-  }
+  // One file per line; the note's YAML may list several.
+  for (const bib of parseFilters(o.bibliography)) file("--bibliography", bib);
   const csl = o.csl.trim();
   if (csl) {
     args.push("--csl", csl);
@@ -256,21 +360,83 @@ export function buildCommand(inputPath: string, o: ExportOptions, helpers: Helpe
   }
 
   const userFilters = parseFilters(o.filters);
+  const lateFilters = parseFilters(o.filtersAfterCiteproc);
   if (o.crossRefEnabled) {
     const crossRef = findExecutable("pandoc-crossref", o.crossRefPath);
     if (!crossRef) problems.push({ code: "crossref-missing" });
-    else if (!containsCrossRef(userFilters, crossRef)) args.push("--filter", crossRef);
+    else if (!containsCrossRef([...userFilters, ...lateFilters], crossRef)) args.push("--filter", crossRef);
   }
-  for (const f of userFilters) {
-    args.push(path.extname(f).toLowerCase() === ".lua" ? "--lua-filter" : "--filter", f);
-  }
+  const addFilters = (list: string[]) => {
+    for (const f of list) args.push(path.extname(f).toLowerCase() === ".lua" ? "--lua-filter" : "--filter", f);
+  };
+  addFilters(userFilters);
 
   if (o.citeproc) args.push("--citeproc");
+  addFilters(lateFilters);
+
+  // ---- switches
+  const set = (k: keyof YamlValues, flag: "-V" | "-M") => {
+    const v = val(k);
+    if (v && v !== yaml[k]) args.push(flag, `${YAML_KEYS[k]}=${v}`);
+  };
+  /** A switch that is off must say so only if the note's YAML switches the feature on. */
+  const flag = (k: keyof YamlValues, ...whenOn: string[]) => {
+    if (!on(k)) return;
+    if (o[k]) args.push(...whenOn);
+    else if (yaml[k] === true) args.push("-M", `${YAML_KEYS[k]}=false`);
+  };
+
+  flag("toc", "--toc");
+  if (o.toc && val("tocDepth")) args.push(`--toc-depth=${val("tocDepth")}`);
+  flag("numberSections", "--number-sections");
+  if (val("topLevelDivision")) args.push(`--top-level-division=${val("topLevelDivision")}`);
+  set("lang", "-M");
+  set("papersize", "-V");
+  set("geometry", "-V");
+  set("fontsize", "-V");
+  set("documentclass", "-V");
+  set("linestretch", "-V");
+  if (o.colorlinks !== (yaml.colorlinks === true)) flag("colorlinks", "-V", "colorlinks=true");
+  if (o.linkCitations !== (yaml.linkCitations === true)) flag("linkCitations", "-M", "link-citations=true");
+
+  if (val("referenceDoc")) file("--reference-doc", val("referenceDoc"));
+  if (on("embedResources") && o.embedResources) args.push("--embed-resources");
+  for (const sheet of on("css") ? parseFilters(o.css) : []) {
+    args.push("--css", sheet);
+    if (!/^https?:/i.test(sheet) && !exists(sheet)) problems.push({ code: "file-missing", detail: sheet });
+  }
+  if (val("template")) file("--template", val("template"));
+  if (val("resourcePath")) {
+    // --resource-path replaces pandoc's default, so keep the note's folder in front.
+    const dirs = val("resourcePath").split(path.delimiter);
+    args.push("--resource-path", (dirs.includes(".") ? dirs : [".", ...dirs]).join(path.delimiter));
+  }
+  // HTML and LaTeX are fragments unless standalone, and these switches need the template.
+  const needsTemplate = o.toc || o.embedResources || val("css") || val("template") || (kind === "latex" && needsHeaderFilter(o));
+  const usesVariables = ["papersize", "geometry", "fontsize", "documentclass", "linestretch"].some((k) => val(k as keyof ExportOptions)) || o.colorlinks;
+  if (output && !pdf && (kind === "html" || kind === "latex") && (needsTemplate || usesVariables)) args.push("--standalone");
+
+  if (o.verbose) args.push("--verbose");
   if (helpers.metadataFile) args.push("--metadata-file", helpers.metadataFile);
 
   args.push(...parseArgumentString(o.extraArgs));
 
   return { executable: pandoc ?? (o.pandocPath.trim() || "pandoc"), args, problems };
+}
+
+/** True if LaTeX lines have to be appended to the header (own packages or alt compatibility). */
+export function needsHeaderFilter(o: ExportOptions): boolean {
+  if (targetKind(o.outputPath) !== "latex") return false;
+  return parseLatexLines(o.latexPackages).length > 0 || (o.latexAltCompat && isPdf(o.outputPath));
+}
+
+/** One package per line: a bare name becomes \\usepackage{name}, LaTeX code is kept. */
+export function parseLatexLines(raw: string): string[] {
+  return raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith("%"))
+    .map((l) => (l.startsWith("\\") ? l : `\\usepackage{${l}}`));
 }
 
 // ------------------------------------------------------------------ hand-edited command
@@ -293,22 +459,30 @@ const OUTPUT_FLAG = /^(?:--output=|-o)(.+)$/;
  *   - or only options (`--toc -V lang=de -o x.pdf`): then pandoc and the note are prepended.
  * Only pandoc is run; anything else is reported as a problem.
  */
-export function parseManualCommand(raw: string, inputPath: string, pandocPath: string, defaultCwd: string): ManualCommand {
+export function parseManualCommand(
+  raw: string,
+  inputPath: string,
+  pandocPath: string,
+  defaultCwd: string,
+  windows = IS_WIN
+): ManualCommand {
+  const P = windows ? path.win32 : path.posix;
   const problems: Problem[] = [];
   const added: string[] = [];
+  // Continuation lines: backslash (POSIX shells), backtick (PowerShell) or caret (cmd) before the line break.
   const text = raw
-    .replace(/\\\r?\n/g, " ")
+    .replace(windows ? /[`^]\r?\n/g : /\\\r?\n/g, " ")
     .split(/\r?\n/)
     .filter((l) => !l.trim().startsWith("#"))
     .join(" ");
-  let tokens = parseArgumentString(text);
+  let tokens = parseArgumentString(text, windows);
 
   // `cd DIR && pandoc …` → run in DIR. Any other chaining is not supported.
   let cwd = defaultCwd;
   const amp = tokens.lastIndexOf("&&");
   if (amp >= 0) {
     const head = tokens.slice(0, amp);
-    if (head.length === 2 && head[0] === "cd") cwd = path.resolve(defaultCwd, head[1]);
+    if (head.length === 2 && head[0] === "cd") cwd = P.resolve(defaultCwd, head[1]);
     else problems.push({ code: "manual-unsupported", detail: head.join(" ") });
     tokens = tokens.slice(amp + 1);
   }
@@ -328,11 +502,11 @@ export function parseManualCommand(raw: string, inputPath: string, pandocPath: s
   } else {
     const first = tokens[0];
     args = tokens.slice(1);
-    if (path.basename(first).toLowerCase().replace(/\.exe$/, "") !== "pandoc") {
+    if (P.basename(first).toLowerCase().replace(/\.exe$/, "") !== "pandoc") {
       problems.push({ code: "manual-not-pandoc", detail: first });
       executable = first;
     } else if (first.includes("/") || first.includes("\\")) {
-      executable = path.resolve(cwd, first);
+      executable = P.resolve(cwd, first);
       if (!isExecutable(executable)) problems.push({ code: "pandoc-missing", detail: first });
     } else {
       // Bare `pandoc`: use the same lookup as the generated command.
@@ -343,7 +517,7 @@ export function parseManualCommand(raw: string, inputPath: string, pandocPath: s
   }
 
   // Without the note as input pandoc would wait on stdin forever.
-  const mentionsInput = args.some((a) => !a.startsWith("-") && path.resolve(cwd, a) === path.resolve(inputPath));
+  const mentionsInput = args.some((a) => !a.startsWith("-") && P.resolve(cwd, a) === P.resolve(inputPath));
   if (!mentionsInput) {
     args = [inputPath, ...args];
     added.push(inputPath);
@@ -358,7 +532,7 @@ export function parseManualCommand(raw: string, inputPath: string, pandocPath: s
       if (m) output = m[1];
     }
   }
-  if (output !== null) output = output === "-" ? null : path.resolve(cwd, output);
+  if (output !== null) output = output === "-" ? null : P.resolve(cwd, output);
 
   return { executable, args, problems, cwd, output, added };
 }
@@ -368,8 +542,14 @@ export function parseManualCommand(raw: string, inputPath: string, pandocPath: s
  * these values are mere defaults. Embed paths are written as code spans so pandoc does not
  * interpret them as Markdown (underscores, asterisks).
  */
-export function buildMetadataYaml(referenceSectionTitle: string | null, embeds: Record<string, string>): string | null {
+export function buildMetadataYaml(
+  referenceSectionTitle: string | null,
+  embeds: Record<string, string>,
+  headerBlocks: string[] = []
+): string | null {
   const meta: Record<string, unknown> = {};
+  // Fenced blocks, so that pandoc does not read the LaTeX as Markdown.
+  if (headerBlocks.length > 0) meta["gutenpress-header"] = headerBlocks.map((b) => "~~~~~\n" + b.trimEnd() + "\n~~~~~\n");
   if (referenceSectionTitle && referenceSectionTitle.trim()) {
     meta["reference-section-title"] = referenceSectionTitle.trim();
   }

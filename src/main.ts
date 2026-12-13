@@ -1,21 +1,36 @@
 import { FileSystemAdapter, Notice, Plugin, TFile } from "obsidian";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { t } from "./i18n";
 import { ExportModal } from "./modal";
-import { DEFAULT_SETTINGS, GutenPressSettingTab, type GutenPressSettings } from "./settings";
+import { DEFAULT_SETTINGS, GutenPressSettingTab, INPUT_FORMAT, OLD_INPUT_FORMATS, type GutenPressSettings } from "./settings";
 import obsidianSyntaxLua from "../assets/obsidian-syntax.lua";
 import latexAltLua from "../assets/latex-alt-compat.lua";
 import latexAltTex from "../assets/latex-alt-compat.tex";
+import headerLua from "../assets/latex-header.lua";
 import { shell } from "electron";
 
 const HELPERS = {
   obsidianFilter: { file: "obsidian-syntax.lua", content: obsidianSyntaxLua },
   latexAltFilter: { file: "latex-alt-compat.lua", content: latexAltLua },
   latexAltHeader: { file: "latex-alt-compat.tex", content: latexAltTex },
+  headerFilter: { file: "latex-header.lua", content: headerLua },
   // run/metadata.yaml is rewritten on every run: keep it out of vault git repositories.
   gitignore: { file: ".gitignore", content: "run/\n" },
 } as const;
+
+/**
+ * SHA-256 of helper files as earlier versions shipped them. A file that still has one of
+ * these contents was never edited, so it is replaced by the current version; edited files
+ * are left alone. Add the old hash here whenever a helper file changes.
+ */
+const SHIPPED_BEFORE: Partial<Record<keyof typeof HELPERS, string[]>> = {
+  // 1.0.0 – 1.1.0
+  obsidianFilter: ["d6f00e1680147a6b2c3456cae9be642eed1b0f9fdb4d8bb3f9047c6b97b92d27"],
+};
+
+const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 
 export default class GutenPressPlugin extends Plugin {
   declare settings: GutenPressSettings;
@@ -60,6 +75,11 @@ export default class GutenPressPlugin extends Plugin {
 
   async loadSettings() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, (await this.loadData()) as Partial<GutenPressSettings> | null);
+    // An unchanged old default follows the new default; a value the user typed stays.
+    if (OLD_INPUT_FORMATS.includes(this.settings.inputFormat)) {
+      this.settings.inputFormat = INPUT_FORMAT;
+      await this.saveSettings();
+    }
   }
 
   async saveSettings() {
@@ -83,20 +103,27 @@ export default class GutenPressPlugin extends Plugin {
       obsidianFilter: path.join(dir, HELPERS.obsidianFilter.file),
       latexAltFilter: path.join(dir, HELPERS.latexAltFilter.file),
       latexAltHeader: path.join(dir, HELPERS.latexAltHeader.file),
+      headerFilter: path.join(dir, HELPERS.headerFilter.file),
     };
   }
 
   /**
-   * Creates the helper files in the plugin folder if they are missing. Existing files are
-   * never overwritten, so your own edits to the Lua filter survive updates.
+   * Creates the helper files in the plugin folder if they are missing, and updates files that
+   * are still exactly as an earlier version shipped them. Edited files are never overwritten,
+   * so your own changes to the Lua filter survive updates.
    */
   ensureHelpers(): boolean {
     try {
       const dir = this.pluginDir();
       mkdirSync(dir, { recursive: true });
-      for (const h of Object.values(HELPERS)) {
+      for (const [key, h] of Object.entries(HELPERS) as Array<[keyof typeof HELPERS, (typeof HELPERS)[keyof typeof HELPERS]]>) {
         const p = path.join(dir, h.file);
-        if (!existsSync(p)) writeFileSync(p, h.content, "utf8");
+        if (!existsSync(p)) {
+          writeFileSync(p, h.content, "utf8");
+          continue;
+        }
+        const old = SHIPPED_BEFORE[key];
+        if (old?.includes(sha256(readFileSync(p, "utf8")))) writeFileSync(p, h.content, "utf8");
       }
       return true;
     } catch (e) {

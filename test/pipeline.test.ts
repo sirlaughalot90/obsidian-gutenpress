@@ -10,9 +10,11 @@ import {
   buildMetadataYaml,
   parseArgumentString,
   parseFilters,
+  parseLatexLines,
   parseManualCommand,
   findExecutable,
   shellQuote,
+  toShellCommand,
   withExtension,
   type ExportOptions,
 } from "../src/pipeline.ts";
@@ -23,7 +25,7 @@ const LUA = path.join(ROOT, "assets", "obsidian-syntax.lua");
 function opts(over: Partial<ExportOptions> = {}): ExportOptions {
   return {
     pandocPath: "",
-    inputFormat: "markdown+wikilinks_title_after_pipe+mark",
+    inputFormat: "markdown+wikilinks_title_after_pipe+mark-pandoc_title_block",
     outputPath: "/tmp/out.html",
     pdfEngine: "auto",
     obsidianSyntax: true,
@@ -35,7 +37,13 @@ function opts(over: Partial<ExportOptions> = {}): ExportOptions {
     csl: "",
     referenceSectionTitle: "Literaturverzeichnis",
     filters: "",
+    filtersAfterCiteproc: "",
     extraArgs: "",
+    toc: false, tocDepth: "", numberSections: false, topLevelDivision: "",
+    papersize: "", geometry: "", fontsize: "", documentclass: "", linestretch: "", lang: "",
+    colorlinks: false, latexPackages: "", linkCitations: false,
+    referenceDoc: "", embedResources: false, css: "",
+    template: "", defaultsFile: "", resourcePath: "", verbose: false,
     ...over,
   };
 }
@@ -44,6 +52,7 @@ const helpers = {
   obsidianFilter: LUA,
   latexAltFilter: "/x/alt.lua",
   latexAltHeader: "/x/alt.tex",
+  headerFilter: path.join(ROOT, "assets", "latex-header.lua"),
   metadataFile: "/x/meta.yaml",
 };
 
@@ -131,6 +140,57 @@ test("helpers", () => {
   assert.equal(shellQuote("--toc"), "--toc");
 });
 
+const joined = (over: Partial<ExportOptions>, yaml = {}) => buildCommand("/n.md", opts(over), helpers, "/", yaml).args.join(" ");
+
+test("switches: nothing set, nothing passed", () => {
+  const s = joined({ outputPath: "/tmp/a.pdf" });
+  assert.doesNotMatch(s, /-V|-M |--toc|--number|--standalone|--include-in-header/);
+});
+
+test("switches: only those that fit the output format", () => {
+  const all: Partial<ExportOptions> = { papersize: "a4", referenceDoc: "/x.docx", embedResources: true, lang: "en-US" };
+  const pdf = joined({ ...all, outputPath: "/tmp/a.pdf" });
+  assert.match(pdf, /-V papersize=a4/);
+  assert.doesNotMatch(pdf, /reference-doc|embed-resources/);
+  const docx = joined({ ...all, outputPath: "/tmp/a.docx" });
+  assert.match(docx, /--reference-doc/);
+  assert.match(docx, /-M lang=en-US/);
+  assert.doesNotMatch(docx, /papersize|embed-resources|--standalone/);
+  assert.match(joined({ ...all, outputPath: "/tmp/a.html" }), /--embed-resources.*--standalone/);
+});
+
+test("switches: the note's YAML is not overridden by equal values, but can be switched off", () => {
+  const yaml = { papersize: "a4", numberSections: true, colorlinks: true };
+  const same = joined({ outputPath: "/tmp/a.pdf", papersize: "a4", numberSections: true, colorlinks: true }, yaml);
+  assert.doesNotMatch(same, /papersize|colorlinks/);
+  const off = joined({ outputPath: "/tmp/a.pdf", papersize: "a5" }, yaml);
+  assert.match(off, /-M numbersections=false/);
+  assert.match(off, /-M colorlinks=false/);
+  assert.match(off, /-V papersize=a5/);
+});
+
+test("filters after citeproc run after it", () => {
+  const a = buildCommand("/n.md", opts({ filters: "/early.lua", filtersAfterCiteproc: "/late.lua" }), helpers).args;
+  assert.ok(a.indexOf("/early.lua") < a.indexOf("--citeproc"));
+  assert.ok(a.indexOf("--citeproc") < a.indexOf("/late.lua"));
+});
+
+test("e2e: LaTeX packages are added to the note's header-includes", { skip: !findExecutable("pandoc") && "pandoc missing" }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "gutenpress-"));
+  for (const yaml of ["header-includes:\n  - \\usepackage{fromyaml}\n", "header-includes: \\usepackage{fromyaml}\n", ""]) {
+    writeFileSync(path.join(dir, "n.md"), `---\n${yaml}---\n\nText.\n`);
+    const out = path.join(dir, "n.tex");
+    const meta = path.join(dir, "meta.yaml");
+    const o = opts({ outputPath: out, citeproc: false, latexPackages: "pdflscape\n\\def\\a_b{*x*}" });
+    writeFileSync(meta, buildMetadataYaml(null, {}, [parseLatexLines(o.latexPackages).join("\n")])!);
+    const cmd = buildCommand(path.join(dir, "n.md"), o, { ...helpers, metadataFile: meta });
+    execFileSync(cmd.executable, cmd.args, { cwd: dir, stdio: "pipe" });
+    const tex = readFileSync(out, "utf8");
+    assert.ok(tex.includes("\\usepackage{pdflscape}\n\\def\\a_b{*x*}"), tex);
+    assert.equal(tex.includes("\\usepackage{fromyaml}"), yaml !== "");
+  }
+});
+
 // ------------------------------------------------------------------ end-to-end with real pandoc
 
 const pandoc = findExecutable("pandoc");
@@ -174,6 +234,57 @@ test("e2e: note with Obsidian syntax and citations", { skip: !pandoc && "pandoc 
   assert.doesNotMatch(html, /Geheim|Interner Kommentar/, "comment and its citation must be gone before citeproc");
   assert.match(html, /Quellen/, "YAML title takes precedence over the plugin default");
   assert.match(html, /<strong>Achtung<\/strong>/);
+});
+
+test("bibliography: one file per line, each checked", () => {
+  const cmd = buildCommand("/n.md", opts({ bibliography: "/a/one.bib\n\n/b/two.json\n" }), helpers);
+  const i = cmd.args.indexOf("--bibliography");
+  assert.deepEqual(cmd.args.slice(i, i + 4), ["--bibliography", "/a/one.bib", "--bibliography", "/b/two.json"]);
+  assert.equal(cmd.problems.filter((p) => p.code === "file-missing").length, 2);
+});
+
+test("Windows: backslashes are path separators, quoting round-trips", () => {
+  const win = String.raw`C:\Users\jan\note.md --css C:\x\a.css`;
+  assert.deepEqual(parseArgumentString(win, true), [String.raw`C:\Users\jan\note.md`, "--css", String.raw`C:\x\a.css`]);
+  const odd = String.raw`C:\Jan's Notes\a b.md`;
+  const quoted = shellQuote(odd, true);
+  assert.equal(quoted, `"${odd}"`);
+  assert.deepEqual(parseArgumentString(quoted, true), [odd]);
+  const cmd = toShellCommand({ executable: String.raw`C:\Pandoc\pandoc.exe`, args: [odd, "-o", String.raw`C:\out\x.pdf`] }, String.raw`C:\Jan's Notes`, true);
+  const m = parseManualCommand(cmd + " `\n  --toc", odd, "", "C:", true);
+  assert.deepEqual(m.args, [odd, "-o", String.raw`C:\out\x.pdf`, "--toc"]);
+  assert.equal(parseManualCommand(cmd, odd, "", "C:", true).problems.filter((p) => p.code === "manual-unsupported").length, 0);
+});
+
+test("e2e: comments in the first line, in lists and quotes", { skip: !pandoc && "pandoc missing" }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "gutenpress-"));
+  writeFileSync(
+    path.join(dir, "note.md"),
+    [
+      "%%Entwurf, nicht zitieren%%",
+      "",
+      "Text.",
+      "",
+      "- Punkt",
+      "",
+      "  %%Kommentar",
+      "",
+      "  geheim%% Rest",
+      "",
+      "> Zitat %%a",
+      ">",
+      "> geheim2%% Ende",
+      "",
+    ].join("\n")
+  );
+  const out = path.join(dir, "note.html");
+  const cmd = buildCommand(path.join(dir, "note.md"), opts({ outputPath: out, citeproc: false }), { ...helpers, metadataFile: null });
+  execFileSync(cmd.executable, [...cmd.args, "--standalone"], { cwd: dir, stdio: "ignore" });
+  const html = readFileSync(out, "utf8");
+  assert.doesNotMatch(html, /Entwurf/, "a comment in the first line must not become the title");
+  assert.doesNotMatch(html, /geheim/);
+  assert.match(html, /Rest/);
+  assert.match(html, /Ende/);
 });
 
 test("e2e: PDF via the configured engine", { skip: !pandoc && "pandoc missing", timeout: 240_000 }, () => {

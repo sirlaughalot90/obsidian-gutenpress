@@ -3,10 +3,11 @@ obsidian-syntax.lua  ·  GutenPress
 =====================================
 Translates Obsidian syntax into constructs pandoc understands. This file lives in the
 plugin folder on purpose: you can read it, change it, or switch rules off below.
-GutenPress never overwrites it once it exists. (To restore the original: delete the
-file and reload the plugin.)
+GutenPress never overwrites your edits; an unedited copy from an earlier version is
+updated automatically. (To restore the original: delete the file and reload the plugin.)
 
-Expects the input format  markdown+wikilinks_title_after_pipe+mark.
+Expects the input format  markdown+wikilinks_title_after_pipe+mark-pandoc_title_block.
+(Without -pandoc_title_block, a %%comment%% in the very first line becomes the title.)
 
 What happens, in this order:
   1. comments   %%comment%% (inline and across several paragraphs) is removed before
@@ -95,7 +96,31 @@ local function strip_comment_inlines(inlines, state)
   return tidy(out)
 end
 
-local function strip_comments_in_blocks(blocks, state)
+local strip_comments_in_blocks
+
+-- Lists, quotes and divs: their blocks are handled like the document, so a comment may
+-- span several paragraphs there too. Each list item and each quote is its own scope.
+local function strip_comments_nested(b)
+  if b.t == "BlockQuote" or b.t == "Div" then
+    b.content = strip_comments_in_blocks(b.content, { inside = false })
+  elseif b.t == "BulletList" or b.t == "OrderedList" then
+    local items = pandoc.List()
+    for _, item in ipairs(b.content) do
+      items:insert(strip_comments_in_blocks(item, { inside = false }))
+    end
+    b.content = items
+  else
+    -- Other containers (tables, definition lists, figures): comments within one paragraph.
+    local function local_strip(p)
+      p.content = strip_comment_inlines(p.content, { inside = false })
+      return p
+    end
+    b = b:walk({ Para = local_strip, Plain = local_strip })
+  end
+  return b
+end
+
+strip_comments_in_blocks = function(blocks, state)
   local out = pandoc.List()
   for _, b in ipairs(blocks) do
     if b.t == "Para" or b.t == "Plain" or b.t == "Header" then
@@ -109,17 +134,7 @@ local function strip_comments_in_blocks(blocks, state)
     elseif state.inside then
       -- Block lies entirely inside a multi-paragraph comment: drop it.
     else
-      -- Nested blocks (lists, quotes): handle comments locally.
-      out:insert(b:walk({
-        Para = function(p)
-          p.content = strip_comment_inlines(p.content, { inside = false })
-          return p
-        end,
-        Plain = function(p)
-          p.content = strip_comment_inlines(p.content, { inside = false })
-          return p
-        end,
-      }))
+      out:insert(strip_comments_nested(b))
     end
   end
   if state.inside then

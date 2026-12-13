@@ -34,8 +34,12 @@ exact pandoc command** that will be executed.
     extraArgs: --number-sections
   ```
 
-- **Citations.** `--citeproc` with your bibliography and CSL style. The reference section
+- **Citations.** `--citeproc` with your bibliography (one or several files) and CSL style. The reference section
   title in the settings is only a default: `reference-section-title` in the note's YAML wins.
+- **Switches for common options**: contents, numbering, language, page and type settings,
+  LaTeX packages, Word style template, single-file HTML, template and defaults file. Only
+  options that fit the output format are shown, and nothing is passed unless you set it.
+  Values from the note's YAML are not overridden unless you change them.
 - **pandoc-crossref** for `@fig:`, `@tbl:` and `@sec:` references.
 
 ## Obsidian syntax
@@ -43,7 +47,9 @@ exact pandoc command** that will be executed.
 pandoc understands only part of Obsidian's Markdown. GutenPress translates the rest with a
 Lua filter that is written to the plugin folder as a readable file, `obsidian-syntax.lua`
 (command *Open Obsidian syntax filter (Lua)*). You can read it, change it, or switch single
-rules off; GutenPress never overwrites your edits. Each run reports in the log what the filter
+rules off; GutenPress never overwrites your edits. A copy you have not edited is updated
+automatically with new versions; to get the current filter after editing, delete the file and
+reload the plugin. Each run reports in the log what the filter
 changed.
 
 | Obsidian | becomes |
@@ -84,7 +90,7 @@ You can also set explicit paths in the settings.
 - **Files outside the vault.** It reads the bibliography, CSL and filter files you configure
   and writes the exported file to the output path you choose, which may be outside the vault.
 - **Files inside the vault.** It writes helper files to its own plugin folder
-  (`obsidian-syntax.lua`, `latex-alt-compat.*`, `run/metadata.yaml`, `.gitignore`). It changes a
+  (`obsidian-syntax.lua`, `latex-header.lua`, `latex-alt-compat.*`, `run/metadata.yaml`, `.gitignore`). It changes a
   note only when you click *Save to note*, and then only the `gutenpress` frontmatter key.
 - **Network.** The plugin itself makes no network requests and collects no telemetry.
   External tools may: tectonic downloads LaTeX packages on first use, and pandoc fetches
@@ -108,14 +114,15 @@ Release: `npm version <x.y.z>` updates `manifest.json` and `versions.json`; push
 |---|---|
 | `src/pipeline.ts` | Pure logic that builds the pandoc arguments; no Obsidian dependency |
 | `src/modal.ts` | Export dialog |
+| `src/fields.ts` | The option switches shared by dialog and settings |
 | `src/runner.ts` | Starts pandoc without a shell and streams its output |
 | `src/settings.ts` | Settings tab |
 | `src/i18n.ts` | English and German strings |
 | `assets/obsidian-syntax.lua` | Lua filter for Obsidian syntax |
 
-Processing order (pandoc applies filters in command-line order): Obsidian syntax filter →
-LaTeX alt compatibility → pandoc-crossref → your filters → citeproc → metadata file →
-additional arguments.
+Processing order (pandoc applies filters in command-line order): defaults file → Obsidian
+syntax filter → LaTeX header lines and alt compatibility → pandoc-crossref → your filters →
+citeproc → filters after citeproc → switches → metadata file → additional arguments.
 
 ## License
 
