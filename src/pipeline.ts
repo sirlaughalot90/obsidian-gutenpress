@@ -1,7 +1,7 @@
 // Pure pipeline logic without any Obsidian dependency: turns an export configuration into
 // the exact pandoc argument list. Unit-tested in test/pipeline.test.ts.
 
-import { existsSync, accessSync, constants } from "node:fs";
+import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 
@@ -114,7 +114,6 @@ export function applies(field: keyof ExportOptions, outputPath: string): boolean
 export interface HelperFiles {
   obsidianFilter: string;
   latexAltFilter: string;
-  latexAltHeader: string;
   /** Lua filter that appends LaTeX lines to the note's header-includes. */
   headerFilter: string;
   /** YAML file with reference title and resolved embeds; null = not needed. */
@@ -124,6 +123,7 @@ export interface HelperFiles {
 export type Problem =
   | { code: "pandoc-missing"; detail: string }
   | { code: "output-missing" }
+  | { code: "output-is-note"; detail: string }
   | { code: "engine-missing"; detail: string }
   | { code: "crossref-missing" }
   | { code: "file-missing"; detail: string }
@@ -137,9 +137,9 @@ export interface BuiltCommand {
   problems: Problem[];
 }
 
-// ------------------------------------------------------------------ executable lookup
-
 const IS_WIN = process.platform === "win32";
+
+// ------------------------------------------------------------------ executable lookup
 
 /** Extra search directories: apps launched from the Finder/Start menu get a minimal PATH. */
 export function extraSearchDirs(platform: NodeJS.Platform = process.platform): string[] {
@@ -171,6 +171,8 @@ export function childPath(): string {
 export function isExecutable(p: string): boolean {
   if (!p) return false;
   try {
+    // Directories are "executable" too, so check for a file first.
+    if (!statSync(p).isFile()) return false;
     accessSync(p, IS_WIN ? constants.F_OK : constants.X_OK);
     return true;
   } catch {
@@ -178,16 +180,26 @@ export function isExecutable(p: string): boolean {
   }
 }
 
+/** Programs found so far. The dialog looks them up on every change; a hit is only re-checked. */
+const found = new Map<string, string>();
+
 /** Finds a program: explicit path first, then PATH plus the extra directories. */
 export function findExecutable(name: string, custom = ""): string | null {
-  const c = custom.trim();
-  if (c && (path.isAbsolute(c) || c.includes(path.sep))) return isExecutable(c) ? c : null;
+  const c = cleanPath(custom);
+  // A relative path is refused: it would depend on the folder Obsidian was started in.
+  if (/[/\\]/.test(c)) return path.isAbsolute(c) && isExecutable(c) ? c : null;
   const base = c || name;
+  const known = found.get(base);
+  if (known && isExecutable(known)) return known;
   const exts = IS_WIN ? ["", ...(process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";").map((e) => e.toLowerCase())] : [""];
-  for (const dir of childPath().split(path.delimiter)) {
+  for (const dir of new Set(childPath().split(path.delimiter))) {
+    if (!path.isAbsolute(dir)) continue;
     for (const ext of exts) {
       const candidate = path.join(dir, base + ext);
-      if (isExecutable(candidate)) return candidate;
+      if (isExecutable(candidate)) {
+        found.set(base, candidate);
+        return candidate;
+      }
     }
   }
   return null;
@@ -202,17 +214,48 @@ export function resolvePdfEngine(engine: PdfEngine): string | null {
   return null;
 }
 
+// ------------------------------------------------------------------ paths
+
+/** Expands a leading ~ to the home folder. There is no shell that would do it. */
+export function expandHome(p: string): string {
+  return /^~(?=$|[/\\])/.test(p) ? os.homedir() + p.slice(1) : p;
+}
+
+/** A path as typed or pasted: trimmed, without surrounding quotes, ~ expanded. */
+export function cleanPath(raw: string): string {
+  const s = raw.trim();
+  return expandHome(/^(["']).+\1$/.test(s) ? s.slice(1, -1) : s);
+}
+
+export function isUrl(p: string): boolean {
+  return /^(https?|file|data):/i.test(p);
+}
+
+/** Same file? Also across symlinks, upper/lower case and composed/decomposed umlauts. */
+export function samePath(a: string, b: string, P: path.PlatformPath = path): boolean {
+  const norm = (p: string) => {
+    const n = P.resolve(p).normalize("NFC");
+    return process.platform === "linux" ? n : n.toLowerCase();
+  };
+  if (norm(a) === norm(b)) return true;
+  try {
+    return realpathSync.native(a) === realpathSync.native(b);
+  } catch {
+    return false; // one of them does not exist (yet)
+  }
+}
+
 // ------------------------------------------------------------------ parsing helpers
 
 export function isPdf(outputPath: string): boolean {
   return path.extname(outputPath.trim()).toLowerCase() === ".pdf";
 }
 
-/** Filter list: one filter per line (commas may appear in paths), # starts a comment line. */
+/** File list: one path per line (commas may appear in paths), # starts a comment line. */
 export function parseFilters(raw: string): string[] {
   return raw
     .split(/\r?\n/)
-    .map((s) => s.trim())
+    .map(cleanPath)
     .filter((s) => s.length > 0 && !s.startsWith("#"));
 }
 
@@ -317,24 +360,30 @@ export function buildCommand(
 ): BuiltCommand {
   const problems: Problem[] = [];
   const args: string[] = [];
-  const exists = (p: string) => existsSync(path.resolve(cwd, p));
-  const file = (flag: string, value: string) => {
+  /**
+   * Passes a file and reports it if it is missing. `lookup`: pandoc also searches its own
+   * data folder for a bare name and adds a missing extension (--template eisvogel), so only
+   * complete paths are checked.
+   */
+  const file = (flag: string, value: string, lookup = false) => {
     args.push(flag, value);
-    if (!exists(value)) problems.push({ code: "file-missing", detail: value });
+    if (isUrl(value) || (lookup && !(/[/\\]/.test(value) && path.extname(value)))) return;
+    if (!existsSync(path.resolve(cwd, value))) problems.push({ code: "file-missing", detail: value });
   };
 
   const pandoc = findExecutable("pandoc", o.pandocPath);
   if (!pandoc) problems.push({ code: "pandoc-missing", detail: o.pandocPath.trim() || "pandoc" });
 
-  const output = o.outputPath.trim();
+  const output = cleanPath(o.outputPath);
   if (!output) problems.push({ code: "output-missing" });
+  else if (samePath(path.resolve(cwd, output), inputPath)) problems.push({ code: "output-is-note", detail: output });
   const kind = targetKind(output);
   const on = (k: keyof ExportOptions) => applies(k, output);
   /** Trimmed value of a text option, "" if it does not apply to this output. */
   const val = (k: keyof ExportOptions) => (on(k) ? String(o[k]).trim() : "");
 
   args.push(inputPath);
-  if (val("defaultsFile")) file("--defaults", val("defaultsFile"));
+  if (val("defaultsFile")) file("--defaults", cleanPath(o.defaultsFile), true);
   if (o.inputFormat.trim()) args.push("--from", o.inputFormat.trim());
   if (output) args.push("--output", output);
 
@@ -352,12 +401,8 @@ export function buildCommand(
 
   // One file per line; the note's YAML may list several.
   for (const bib of parseFilters(o.bibliography)) file("--bibliography", bib);
-  const csl = o.csl.trim();
-  if (csl) {
-    args.push("--csl", csl);
-    // pandoc also accepts CSL style names/URLs from its own data dir; only check obvious paths.
-    if ((csl.includes("/") || csl.includes("\\")) && !exists(csl)) problems.push({ code: "file-missing", detail: csl });
-  }
+  const csl = cleanPath(o.csl);
+  if (csl) file("--csl", csl, true);
 
   const userFilters = parseFilters(o.filters);
   const lateFilters = parseFilters(o.filtersAfterCiteproc);
@@ -367,7 +412,7 @@ export function buildCommand(
     else if (!containsCrossRef([...userFilters, ...lateFilters], crossRef)) args.push("--filter", crossRef);
   }
   const addFilters = (list: string[]) => {
-    for (const f of list) args.push(path.extname(f).toLowerCase() === ".lua" ? "--lua-filter" : "--filter", f);
+    for (const f of list) file(path.extname(f).toLowerCase() === ".lua" ? "--lua-filter" : "--filter", f, true);
   };
   addFilters(userFilters);
 
@@ -399,16 +444,13 @@ export function buildCommand(
   if (o.colorlinks !== (yaml.colorlinks === true)) flag("colorlinks", "-V", "colorlinks=true");
   if (o.linkCitations !== (yaml.linkCitations === true)) flag("linkCitations", "-M", "link-citations=true");
 
-  if (val("referenceDoc")) file("--reference-doc", val("referenceDoc"));
+  if (val("referenceDoc")) file("--reference-doc", cleanPath(o.referenceDoc));
   if (on("embedResources") && o.embedResources) args.push("--embed-resources");
-  for (const sheet of on("css") ? parseFilters(o.css) : []) {
-    args.push("--css", sheet);
-    if (!/^https?:/i.test(sheet) && !exists(sheet)) problems.push({ code: "file-missing", detail: sheet });
-  }
-  if (val("template")) file("--template", val("template"));
+  for (const sheet of on("css") ? parseFilters(o.css) : []) file("--css", sheet);
+  if (val("template")) file("--template", cleanPath(o.template), true);
   if (val("resourcePath")) {
     // --resource-path replaces pandoc's default, so keep the note's folder in front.
-    const dirs = val("resourcePath").split(path.delimiter);
+    const dirs = val("resourcePath").split(path.delimiter).map(cleanPath).filter(Boolean);
     args.push("--resource-path", (dirs.includes(".") ? dirs : [".", ...dirs]).join(path.delimiter));
   }
   // HTML and LaTeX are fragments unless standalone, and these switches need the template.
@@ -451,6 +493,15 @@ export interface ManualCommand extends BuiltCommand {
 }
 
 const OUTPUT_FLAG = /^(?:--output=|-o)(.+)$/;
+const SHELL_OPERATOR = /^(?:&&?|\|\|?|;|<|[\d&]?>.*)$/;
+
+const META_END = "GUTENPRESS_META";
+const COPIED_METADATA = new RegExp(`^mkdir -p .*\\r?\\ncat > .* <<'${META_END}'\\r?\\n[^]*?\\n${META_END}\\r?\\n`, "m");
+
+/** Shell lines that create the metadata file, so that a copied command runs outside Obsidian. */
+export function metadataShellLines(file: string, content: string): string {
+  return `mkdir -p ${shellQuote(path.dirname(file))}\ncat > ${shellQuote(file)} <<'${META_END}'\n${content}${META_END}\n`;
+}
 
 /**
  * Turns the hand-edited command field into a run. Accepts
@@ -470,12 +521,14 @@ export function parseManualCommand(
   const problems: Problem[] = [];
   const added: string[] = [];
   // Continuation lines: backslash (POSIX shells), backtick (PowerShell) or caret (cmd) before the line break.
+  // What "Copy command" puts in front to create the metadata file is done by GutenPress itself.
   const text = raw
+    .replace(COPIED_METADATA, "")
     .replace(windows ? /[`^]\r?\n/g : /\\\r?\n/g, " ")
     .split(/\r?\n/)
     .filter((l) => !l.trim().startsWith("#"))
     .join(" ");
-  let tokens = parseArgumentString(text, windows);
+  let tokens = parseArgumentString(text, windows).map(expandHome);
 
   // `cd DIR && pandoc …` → run in DIR. Any other chaining is not supported.
   let cwd = defaultCwd;
@@ -486,9 +539,8 @@ export function parseManualCommand(
     else problems.push({ code: "manual-unsupported", detail: head.join(" ") });
     tokens = tokens.slice(amp + 1);
   }
-  if (tokens.some((x) => ["&&", "||", "|", ";", ">", "<"].includes(x))) {
-    problems.push({ code: "manual-unsupported", detail: tokens.find((x) => ["&&", "||", "|", ";", ">", "<"].includes(x)) ?? "" });
-  }
+  const operator = tokens.find((x) => SHELL_OPERATOR.test(x));
+  if (operator) problems.push({ code: "manual-unsupported", detail: operator });
 
   let executable: string;
   let args: string[];
@@ -517,7 +569,7 @@ export function parseManualCommand(
   }
 
   // Without the note as input pandoc would wait on stdin forever.
-  const mentionsInput = args.some((a) => !a.startsWith("-") && P.resolve(cwd, a) === P.resolve(inputPath));
+  const mentionsInput = args.some((a) => !a.startsWith("-") && samePath(P.resolve(cwd, a), inputPath, P));
   if (!mentionsInput) {
     args = [inputPath, ...args];
     added.push(inputPath);
@@ -533,8 +585,16 @@ export function parseManualCommand(
     }
   }
   if (output !== null) output = output === "-" ? null : P.resolve(cwd, output);
+  if (output !== null && samePath(output, inputPath, P)) problems.push({ code: "output-is-note", detail: output });
 
   return { executable, args, problems, cwd, output, added };
+}
+
+/** Markdown code span; a path with backticks needs a longer fence. */
+function codeSpan(text: string): string {
+  const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(longest + 1);
+  return longest ? `${fence} ${text} ${fence}` : fence + text + fence;
 }
 
 /**
@@ -556,7 +616,7 @@ export function buildMetadataYaml(
   const entries = Object.entries(embeds);
   if (entries.length > 0) {
     const map: Record<string, string> = {};
-    for (const [link, abs] of entries) map[link] = "`" + abs.replace(/`/g, "") + "`";
+    for (const [link, abs] of entries) map[link] = codeSpan(abs);
     meta["gutenpress-embeds"] = map;
   }
   if (Object.keys(meta).length === 0) return null;
@@ -568,6 +628,66 @@ export function buildMetadataYaml(
 export function withExtension(p: string, format: OutputFormat): string {
   const trimmed = p.trim();
   if (!trimmed) return trimmed;
-  const ext = path.extname(trimmed);
-  return (ext ? trimmed.slice(0, -ext.length) : trimmed) + "." + format;
+  // "Draft v1.2" or "Dr. Smith" have no file extension.
+  const ext = /\.(?=[a-z0-9]*[a-z])[a-z0-9]{1,8}$/i.exec(trimmed)?.[0] ?? "";
+  return trimmed.slice(0, trimmed.length - ext.length) + "." + format;
+}
+
+/** Suggested file name. Markdown output next to the note would otherwise replace the note. */
+export function outputName(basename: string, format: OutputFormat): string {
+  return `${basename}${format === "md" ? "-export" : ""}.${format}`;
+}
+
+/** Types that are safe to open with a click; a program or script is only shown in its folder. */
+export function canOpen(output: string): boolean {
+  return /\.(pdf|docx|odt|html?|tex|md|epub|pptx|rtf|txt)$/i.test(output);
+}
+
+// ------------------------------------------------------------------ settings and trust
+
+/**
+ * Saved settings on top of the defaults. A value of the wrong type (hand-edited or damaged
+ * data.json) falls back to its default instead of breaking the dialog.
+ */
+export function mergeSettings<T extends object>(defaults: T, saved: unknown): T {
+  const result = structuredClone(defaults);
+  if (typeof saved !== "object" || saved === null) return result;
+  for (const [k, v] of Object.entries(saved as Record<string, unknown>)) {
+    if (!Object.hasOwn(defaults, k)) continue;
+    const d = defaults[k as keyof T];
+    if (typeof v === typeof d && v !== null && Array.isArray(v) === Array.isArray(d)) Object.assign(result, { [k]: v });
+  }
+  return result;
+}
+
+/** Options with which a run can start a program or load code, whatever their value. */
+const RUNS_CODE = ["pandocPath", "crossRefPath", "filters", "filtersAfterCiteproc", "defaultsFile"] as const;
+
+/** Additional arguments that only change the layout. Everything else may load code. */
+const HARMLESS_ARG =
+  /^(?:-[sN]|--(?:standalone|toc|table-of-contents|number-sections|citeproc|verbose|(?:toc-depth|top-level-division|shift-heading-level-by|dpi|wrap|columns|number-offset|metadata|variable)=.*)|-[MV].+)$/;
+
+function harmlessArguments(raw: string): boolean {
+  const args = parseArgumentString(raw);
+  for (let i = 0; i < args.length; i++) {
+    if (["-M", "-V", "--metadata", "--variable"].includes(args[i])) i++;
+    else if (!HARMLESS_ARG.test(args[i])) return false;
+  }
+  return true;
+}
+
+/**
+ * The options among `keys` (those that come from the note) with which the run could start
+ * other programs or load code. A note may be from someone else, so these need the user's
+ * consent before the first run.
+ */
+export function riskyOptions(o: ExportOptions, keys: Iterable<keyof ExportOptions>): Array<keyof ExportOptions> {
+  return [...keys].filter((k) => {
+    const v = o[k];
+    if (typeof v !== "string" || !v.trim()) return false;
+    if ((RUNS_CODE as readonly string[]).includes(k)) return true;
+    if (k === "extraArgs") return !harmlessArguments(v);
+    // --from also takes the path of a Lua script.
+    return k === "inputFormat" && !/^\w+([+-]\w+)*$/.test(v.trim());
+  });
 }

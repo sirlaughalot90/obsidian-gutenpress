@@ -1,10 +1,11 @@
-import { FileSystemAdapter, Notice, Plugin, TFile } from "obsidian";
+import { FileSystemAdapter, MarkdownView, Notice, Plugin, TFile, debounce } from "obsidian";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { t } from "./i18n";
 import { ExportModal } from "./modal";
 import { DEFAULT_SETTINGS, GutenPressSettingTab, INPUT_FORMAT, OLD_INPUT_FORMATS, type GutenPressSettings } from "./settings";
+import { OUTPUT_FORMATS, PDF_ENGINES, mergeSettings } from "./pipeline";
 import obsidianSyntaxLua from "../assets/obsidian-syntax.lua";
 import latexAltLua from "../assets/latex-alt-compat.lua";
 import latexAltTex from "../assets/latex-alt-compat.tex";
@@ -26,14 +27,18 @@ const HELPERS = {
  * are left alone. Add the old hash here whenever a helper file changes.
  */
 const SHIPPED_BEFORE: Partial<Record<keyof typeof HELPERS, string[]>> = {
-  // 1.0.0 – 1.1.0
-  obsidianFilter: ["d6f00e1680147a6b2c3456cae9be642eed1b0f9fdb4d8bb3f9047c6b97b92d27"],
+  obsidianFilter: [
+    "d6f00e1680147a6b2c3456cae9be642eed1b0f9fdb4d8bb3f9047c6b97b92d27", // 1.0.0 – 1.1.0
+    "cf63d5337c741c845edf9a2e399124638489abbf26e1429c2fdc9aee5105885a", // 1.2.0
+  ],
 };
 
 const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 
 export default class GutenPressPlugin extends Plugin {
   declare settings: GutenPressSettings;
+  /** For text fields: one write after typing instead of one per key. */
+  readonly saveSoon = debounce(() => void this.saveSettings(), 500, true);
 
   async onload() {
     await this.loadSettings();
@@ -73,8 +78,14 @@ export default class GutenPressPlugin extends Plugin {
     this.addSettingTab(new GutenPressSettingTab(this.app, this));
   }
 
+  onunload() {
+    this.saveSoon.run();
+  }
+
   async loadSettings() {
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, (await this.loadData()) as Partial<GutenPressSettings> | null);
+    this.settings = mergeSettings(DEFAULT_SETTINGS, await this.loadData());
+    if (!OUTPUT_FORMATS.includes(this.settings.outputFormat)) this.settings.outputFormat = DEFAULT_SETTINGS.outputFormat;
+    if (!PDF_ENGINES.includes(this.settings.pdfEngine)) this.settings.pdfEngine = DEFAULT_SETTINGS.pdfEngine;
     // An unchanged old default follows the new default; a value the user typed stays.
     if (OLD_INPUT_FORMATS.includes(this.settings.inputFormat)) {
       this.settings.inputFormat = INPUT_FORMAT;
@@ -84,6 +95,29 @@ export default class GutenPressPlugin extends Plugin {
 
   async saveSettings() {
     await this.saveData(this.settings);
+  }
+
+  /** Fingerprint of a note value; the folder counts because relative paths depend on it. */
+  private approvalKey(file: TFile, option: string, value: string): string {
+    return sha256(JSON.stringify([file.parent?.path ?? "", option, value]));
+  }
+
+  isApproved(file: TFile, option: string, value: string): boolean {
+    return this.settings.approved.includes(this.approvalKey(file, option, value));
+  }
+
+  async approve(file: TFile, values: Array<[option: string, value: string]>) {
+    if (values.length === 0) return;
+    const keys = values.map(([option, value]) => this.approvalKey(file, option, value));
+    this.settings.approved = [...new Set([...this.settings.approved, ...keys])];
+    await this.saveSettings();
+  }
+
+  /** Obsidian saves with a delay; pandoc reads the file, so write open changes first. */
+  async saveOpenEditors(file: TFile) {
+    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+      if (leaf.view instanceof MarkdownView && leaf.view.file === file) await leaf.view.save();
+    }
   }
 
   vaultBasePath(): string {
@@ -134,7 +168,9 @@ export default class GutenPressPlugin extends Plugin {
   }
 
   openPath(p: string) {
-    void shell.openPath(p);
+    void shell.openPath(p).then((error) => {
+      if (error) new Notice(error);
+    });
   }
 
   revealPath(p: string) {

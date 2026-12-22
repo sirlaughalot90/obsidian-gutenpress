@@ -2,12 +2,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import * as path from "node:path";
 import {
   buildCommand,
   buildMetadataYaml,
+  canOpen,
+  mergeSettings,
+  metadataShellLines,
+  outputName,
+  riskyOptions,
   parseArgumentString,
   parseFilters,
   parseLatexLines,
@@ -18,6 +24,10 @@ import {
   withExtension,
   type ExportOptions,
 } from "../src/pipeline.ts";
+import { runPandoc } from "../src/runner.ts";
+
+// The runner uses Obsidian's window timers.
+Object.assign(globalThis, { window: globalThis });
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const LUA = path.join(ROOT, "assets", "obsidian-syntax.lua");
@@ -51,7 +61,6 @@ function opts(over: Partial<ExportOptions> = {}): ExportOptions {
 const helpers = {
   obsidianFilter: LUA,
   latexAltFilter: "/x/alt.lua",
-  latexAltHeader: "/x/alt.tex",
   headerFilter: path.join(ROOT, "assets", "latex-header.lua"),
   metadataFile: "/x/meta.yaml",
 };
@@ -299,4 +308,153 @@ test("e2e: PDF via the configured engine", { skip: !pandoc && "pandoc missing", 
   execFileSync(cmd.executable, cmd.args, { cwd: dir, stdio: "pipe" });
   assert.ok(existsSync(out));
   assert.equal(readFileSync(out).subarray(0, 4).toString(), "%PDF");
+});
+
+// ------------------------------------------------------------------ edge cases and safety
+
+const codesOf = (over: Partial<ExportOptions>, input = "/n.md", cwd?: string) =>
+  buildCommand(input, opts(over), helpers, cwd).problems.map((p) => p.code);
+
+test("the note is never its own output", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "gutenpress-"));
+  const note = path.join(dir, "Übung.md");
+  writeFileSync(note, "x");
+  assert.ok(codesOf({ outputPath: note }, note).includes("output-is-note"));
+  assert.ok(codesOf({ outputPath: "Übung.md" }, note, dir).includes("output-is-note"));
+  assert.ok(codesOf({ outputPath: note.normalize("NFD") }, note).includes("output-is-note"));
+  assert.ok(!codesOf({ outputPath: path.join(dir, outputName("Übung", "md")) }, note).includes("output-is-note"));
+  const manual = parseManualCommand("pandoc Übung.md -o ./Übung.md", note, "", dir);
+  assert.ok(manual.problems.some((p) => p.code === "output-is-note"));
+  assert.equal(outputName("a", "pdf"), "a.pdf");
+});
+
+test("file extension: dots in names are kept", () => {
+  assert.equal(withExtension("/a/Entwurf v1.2", "docx"), "/a/Entwurf v1.2.docx");
+  assert.equal(withExtension("/a/Kapitel 1.2.pdf", "docx"), "/a/Kapitel 1.2.docx");
+  assert.equal(withExtension("/a.b/Notiz", "pdf"), "/a.b/Notiz.pdf");
+});
+
+test("paths: ~ and pasted quotes", () => {
+  const args = buildCommand("/n.md", opts({ outputPath: "~/x.html", template: '"/a b/t.html"', bibliography: "~/l.bib" }), helpers).args;
+  assert.ok(args.includes(path.join(homedir(), "x.html")));
+  assert.ok(args.includes("/a b/t.html"));
+  assert.ok(args.includes(path.join(homedir(), "l.bib")));
+  assert.equal(parseManualCommand("--toc -o ~/x.pdf", "/n/a.md", "", "/n").output, path.join(homedir(), "x.pdf"));
+});
+
+test("names that pandoc looks up itself are not reported as missing", () => {
+  assert.ok(!codesOf({ template: "eisvogel", defaultsFile: "diss", csl: "apa" }).includes("file-missing"));
+  assert.ok(!codesOf({ csl: "https://www.zotero.org/styles/apa" }).includes("file-missing"));
+  assert.ok(codesOf({ filters: "/gibt/es/nicht.lua" }).includes("file-missing"));
+});
+
+test("executables: a folder or a relative path is not a program", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "gutenpress-"));
+  mkdirSync(path.join(dir, "pandoc"));
+  assert.equal(findExecutable("pandoc", path.join(dir, "pandoc")), null);
+  assert.equal(findExecutable("pandoc", "./pandoc"), null);
+});
+
+test("copied command: can be pasted back, and no shell expansion in paths", () => {
+  const file = "/v/$(touch x)/run/metadata.yaml";
+  const head = metadataShellLines(file, buildMetadataYaml("Literatur && mehr", {})!);
+  assert.ok(head.includes("cat > '/v/$(touch x)/run/metadata.yaml'"));
+  const m = parseManualCommand(head + "cd /notes && pandoc /notes/a.md --toc -o b.pdf", "/notes/a.md", "", "/x");
+  assert.deepEqual(m.problems.filter((p) => p.code !== "pandoc-missing"), []);
+  assert.deepEqual(m.args, ["/notes/a.md", "--toc", "-o", "b.pdf"]);
+  assert.equal(m.cwd, "/notes");
+});
+
+test("hand-edited command: redirects without spaces", () => {
+  for (const raw of ["pandoc a.md >x", "pandoc a.md 2>&1", "pandoc a.md >> x", "pandoc a.md &"]) {
+    assert.ok(parseManualCommand(raw, "/n/a.md", "", "/n").problems.some((p) => p.code === "manual-unsupported"), raw);
+  }
+});
+
+test("note values that can load code are recognised", () => {
+  const risky = (over: Partial<ExportOptions>) => riskyOptions(opts(over), Object.keys(over) as Array<keyof ExportOptions>);
+  assert.deepEqual(risky({ pandocPath: "/x/evil", filters: "f.py", csl: "a.csl", toc: true }), ["pandocPath", "filters"]);
+  assert.deepEqual(risky({ extraArgs: "--number-sections -M papersize=a4 -V 'mainfont=X Y' --toc-depth=2" }), []);
+  for (const extraArgs of ["--filter=x", "--lua x.lua", "-F x", "-Lx.lua", "--pdf-engine=x", "--toc -d x", "-M --filter x"]) {
+    // "-M --filter x": the flag is swallowed as a value, but the rest is unknown.
+    assert.deepEqual(risky({ extraArgs }), ["extraArgs"], extraArgs);
+  }
+  assert.deepEqual(risky({ inputFormat: "markdown+mark-smart" }), []);
+  assert.deepEqual(risky({ inputFormat: "reader.lua" }), ["inputFormat"]);
+  assert.ok(canOpen("/a/b.PDF"));
+  assert.ok(!canOpen("/a/b.command"));
+});
+
+test("settings: damaged values fall back to the defaults", () => {
+  const d = { a: "x", b: true, list: [] as string[] };
+  assert.deepEqual(mergeSettings(d, { a: null, b: "yes", list: {}, other: 1 }), d);
+  assert.deepEqual(mergeSettings(d, { a: "y", list: ["1"] }), { a: "y", b: true, list: ["1"] });
+  assert.deepEqual(mergeSettings(d, null), d);
+  assert.notEqual(mergeSettings(d, null).list, d.list);
+});
+
+test("helper files: main.ts does not list the current version as an old one", () => {
+  const main = readFileSync(path.join(ROOT, "src", "main.ts"), "utf8");
+  assert.ok(!main.includes(createHash("sha256").update(readFileSync(LUA)).digest("hex")));
+});
+
+const posix = process.platform !== "win32";
+
+test("runner: cancelling also stops what pandoc started", { skip: !posix && "POSIX only", timeout: 10_000 }, async () => {
+  let out = "";
+  const h = runPandoc("/bin/sh", ["-c", "sleep 60 & echo $!; wait"], "/", (c) => {
+    out += c;
+    h.cancel();
+  });
+  const r = await h.done;
+  assert.ok(r.cancelled);
+  await new Promise((ok) => setTimeout(ok, 200));
+  const state = (() => {
+    try {
+      return execFileSync("ps", ["-o", "stat=", "-p", out.trim()], { encoding: "utf8" }).trim();
+    } catch {
+      return "";
+    }
+  })();
+  assert.ok(state === "" || state.startsWith("Z"), `child still running: ${state}`);
+});
+
+test("runner: missing program and closed stdin", { timeout: 10_000 }, async () => {
+  const r = await runPandoc("/gibt/es/nicht", [], "/", () => {}).done;
+  assert.ok(r.launchError);
+  if (posix) assert.equal((await runPandoc("/bin/cat", [], "/", () => {}).done).exitCode, 0);
+});
+
+function filterToHtml(lines: string[], embeds: Record<string, string> = {}): string {
+  const dir = mkdtempSync(path.join(tmpdir(), "gutenpress-"));
+  const note = path.join(dir, "note.md");
+  const out = path.join(dir, "note.html");
+  const meta = path.join(dir, "meta.yaml");
+  writeFileSync(note, lines.join("\n") + "\n");
+  writeFileSync(meta, buildMetadataYaml("x", embeds)!);
+  const cmd = buildCommand(note, opts({ outputPath: out, citeproc: false }), { ...helpers, metadataFile: meta });
+  execFileSync(cmd.executable, cmd.args, { cwd: dir, stdio: "pipe" });
+  return readFileSync(out, "utf8");
+}
+
+test("e2e: comments inside formatting, quotation marks and footnotes", { skip: !pandoc && "pandoc missing" }, () => {
+  const html = filterToHtml(['**fett %%geheim1%% bleibt1** "Zitat %%geheim2" geheim3%% bleibt2[^1]', "", "[^1]: Fuß %%geheim4%% bleibt3"]);
+  assert.doesNotMatch(html, /geheim/);
+  for (const x of ["bleibt1", "bleibt2", "bleibt3"]) assert.ok(html.includes(x), x);
+});
+
+test("e2e: a comment that contains a list ends where it ends", { skip: !pandoc && "pandoc missing" }, () => {
+  const html = filterToHtml(["Vorher.", "", "%%", "", "- geheim1", "- geheim2", "%%", "", "Nachher.", "", "- Punkt"]);
+  assert.doesNotMatch(html, /geheim/);
+  assert.match(html, /Nachher/);
+  assert.match(html, /Punkt/);
+});
+
+test("e2e: block IDs in lists, callout variants, images found by Obsidian", { skip: !pandoc && "pandoc missing" }, () => {
+  const html = filterToHtml(["- Punkt ^abc123", "- zwei", "", "> [!info|breit]- Titel", "> Inhalt", "", "![x](Bild%201.png)"], {
+    "Bild 1.png": "/v/a`b/Bild 1.png",
+  });
+  assert.doesNotMatch(html, /abc123|\[!info/);
+  assert.match(html, /<strong>Titel<\/strong>/);
+  assert.match(html, /src="\/v\/a(`|%60)b\/Bild(%20| )1\.png"/);
 });
