@@ -22,7 +22,8 @@ jobs:
           node-version: "24"
       - name: Install pandoc (Ubuntu's package is too old for the mark extension)
         run: |
-          curl -sSLo pandoc.deb https://github.com/jgm/pandoc/releases/download/3.6.4/pandoc-3.6.4-1-amd64.deb
+          curl -fsSLo pandoc.deb https://github.com/jgm/pandoc/releases/download/3.6.4/pandoc-3.6.4-1-amd64.deb
+          echo "68e5516a5464b12354146e9e23bc41a4c05f302f4ba5def9bdc49f1e2db0d1e0  pandoc.deb" | sha256sum -c
           sudo dpkg -i pandoc.deb
       - run: npm ci
       - run: npm run lint

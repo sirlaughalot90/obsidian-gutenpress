@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+Safety
+
+- Values in a note's `gutenpress` key that can start other programs or load code (path to pandoc, filters, defaults file, a stored command, most additional arguments) must be allowed once per note and value before the first export. Values you enter in the dialog and save yourself are allowed automatically. Existing notes with such values ask once.
+- Markdown output no longer suggests the note itself as output file (now `Note-export.md`), and an output path that points to the note is refused.
+- If the output file appears after the dialog last checked, the first click only shows the overwrite warning.
+- *Copy command* quotes the metadata path for the shell. *Open* is only offered for document types, not for scripts.
+
+Fixed
+
+- Comments inside bold or italic text, quotation marks, links and footnotes ended up in the export.
+- A `%%comment%%` that contained a list removed the rest of the document.
+- With pandoc 3.1.7 to 3.6.2, wikilinks stayed links and image embeds were not resolved.
+- Block IDs in tight lists, callouts like `[!info|wide]` and sized images in tables (`\|300`) are translated; `![](image.png)` is found anywhere in the vault.
+- The copied command can be pasted back into the command field.
+- Template, defaults file and CSL style may be names from pandoc's data folder (`--template eisvogel`) or URLs. `~` and quoted paths are understood.
+- *Save to note* dropped changes to a bibliography or CSL file that the note's YAML sets.
+- Cancelling also stops the PDF engine. Unsaved changes in the editor are written before the export.
+- Changing the format of a name such as `Draft v1.2` no longer cuts off part of the name.
+- Damaged settings fall back to the defaults; errors while saving or copying are shown in the dialog.
+
+Leaner
+
+- The dialog updates after you stop typing instead of on every key, remembers where programs are, and limits very long logs. Settings are written once after typing.
+- Options and defaults are defined in one place.
+
 ## 1.2.0
 
 - Switches for the most common pandoc options, in the dialog and as defaults in the settings: table of contents and depth, section numbers, top-level division, language, paper size, margins, font size, document class, line spacing, coloured links, extra LaTeX packages, linked citations, Word/ODT style template, single-file HTML and style sheets, resource folders, template, defaults file and verbose log. Switches that do not fit the output format are hidden.

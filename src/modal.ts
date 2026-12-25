@@ -1,5 +1,5 @@
-import { App, Modal, Notice, Setting, TFile, getLinkpath, normalizePath } from "obsidian";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { App, Modal, Notice, Setting, TFile, debounce, getLinkpath, normalizePath } from "obsidian";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import type GutenPressPlugin from "./main";
 import { problemText, t } from "./i18n";
@@ -10,9 +10,15 @@ import {
   applies,
   buildCommand,
   buildMetadataYaml,
+  canOpen,
+  cleanPath,
+  isUrl,
+  metadataShellLines,
   needsHeaderFilter,
+  outputName,
   parseLatexLines,
   parseManualCommand,
+  riskyOptions,
   toShellCommand,
   withExtension,
   type BuiltCommand,
@@ -24,21 +30,19 @@ import {
 } from "./pipeline";
 import { ADVANCED, CITATION, FORMAT, LATE_FILTERS, PAGE, PROCESSING, STRUCTURE, addControl, fieldDesc, fieldName, type Field as SwitchField } from "./fields";
 import { runPandoc, type RunHandle } from "./runner";
-import type { GutenPressSettings } from "./settings";
+import { LogView } from "./log";
+import { OPTION_KEYS } from "./settings";
 
 type Origin = "default" | "yaml" | "note";
 type Field = keyof ExportOptions;
 
-/** Fields that may be stored in the note's frontmatter under `gutenpress`. */
-const NOTE_KEYS: Field[] = [
-  "inputFormat", "pdfEngine", "obsidianSyntax", "latexAltCompat", "crossRefEnabled", "crossRefPath",
-  "citeproc", "bibliography", "csl", "referenceSectionTitle", "filters", "extraArgs", "pandocPath",
-  ...[...STRUCTURE, ...PAGE, ...CITATION, ...FORMAT, ...PROCESSING, LATE_FILTERS, ...ADVANCED].map((f) => f.key),
-];
-
 export class ExportModal extends Modal {
   private opts!: ExportOptions;
   private origin: Partial<Record<Field, Origin>> = {};
+  /** Values without the note's `gutenpress` key: plugin defaults and pandoc's YAML fields. */
+  private base!: ExportOptions;
+  /** What the note's `gutenpress` key sets, including `command`. */
+  private noteValues: Record<string, unknown> = {};
   private format!: OutputFormat;
   private defaultOutput!: string;
   private readonly vaultBase: string;
@@ -62,10 +66,17 @@ export class ExportModal extends Modal {
   private overwriteEl!: HTMLElement;
   private runBtn!: HTMLButtonElement;
   private cancelBtn!: HTMLButtonElement;
+  private consentEl!: HTMLElement;
   private logEl!: HTMLElement;
+  private log!: LogView;
   private statusEl!: HTMLElement;
   private resultEl!: HTMLElement;
   private running: RunHandle | null = null;
+  /** From the click on Export until the run has ended. */
+  private busy = false;
+  /** Existing output file the dialog currently warns about. */
+  private warnedOutput: string | null = null;
+  private readonly refreshSoon = debounce(() => void this.refresh(), 120, true);
 
   constructor(
     app: App,
@@ -81,49 +92,16 @@ export class ExportModal extends Modal {
   // ---------------------------------------------------------------- values
 
   private resolveOptions() {
-    const s: GutenPressSettings = this.plugin.settings;
+    const s = this.plugin.settings;
     const cache = this.app.metadataCache.getFileCache(this.file);
     const fm = (cache?.frontmatter ?? {}) as Record<string, unknown>;
     const note = (typeof fm.gutenpress === "object" && fm.gutenpress !== null ? fm.gutenpress : {}) as Record<string, unknown>;
 
-    const o: ExportOptions = {
-      pandocPath: s.pandocPath,
-      inputFormat: s.inputFormat,
-      outputPath: "",
-      pdfEngine: s.pdfEngine,
-      obsidianSyntax: s.obsidianSyntax,
-      latexAltCompat: s.latexAltCompat,
-      crossRefEnabled: s.crossRefEnabled,
-      crossRefPath: s.crossRefPath,
-      citeproc: s.citeproc,
-      bibliography: s.bibliography,
-      csl: s.csl,
-      referenceSectionTitle: s.referenceSectionTitle,
-      filters: s.filters,
-      filtersAfterCiteproc: s.filtersAfterCiteproc,
-      extraArgs: s.extraArgs,
-      toc: s.toc,
-      tocDepth: s.tocDepth,
-      numberSections: s.numberSections,
-      topLevelDivision: s.topLevelDivision,
-      papersize: s.papersize,
-      geometry: s.geometry,
-      fontsize: s.fontsize,
-      documentclass: s.documentclass,
-      linestretch: s.linestretch,
-      lang: s.lang,
-      colorlinks: s.colorlinks,
-      latexPackages: s.latexPackages,
-      linkCitations: s.linkCitations,
-      referenceDoc: s.referenceDoc,
-      embedResources: s.embedResources,
-      css: s.css,
-      template: s.template,
-      defaultsFile: s.defaultsFile,
-      resourcePath: s.resourcePath,
-      verbose: s.verbose,
-    };
-    for (const k of Object.keys(o) as Field[]) this.origin[k] = "default";
+    const o = { outputPath: "" } as ExportOptions;
+    for (const k of OPTION_KEYS) {
+      Object.assign(o, { [k]: s[k] });
+      this.origin[k] = "default";
+    }
 
     // pandoc's own YAML fields. We pass them explicitly so the command is complete
     // (a --bibliography on the command line would otherwise override the YAML).
@@ -132,7 +110,7 @@ export class ExportModal extends Modal {
       const raw = fm[key];
       const list = (Array.isArray(raw) ? raw : [raw]).filter((v): v is string => typeof v === "string" && v.trim() !== "");
       if (list.length === 0 || (key === "csl" && list.length > 1)) continue;
-      o[key] = list.map((v) => (path.isAbsolute(v) ? v : path.join(this.noteDir, v))).join("\n");
+      o[key] = list.map((v) => this.yamlFile(v, key === "csl")).join("\n");
       this.origin[key] = "yaml";
     }
     if (typeof fm["reference-section-title"] === "string") this.yamlRefTitle = fm["reference-section-title"];
@@ -145,48 +123,75 @@ export class ExportModal extends Modal {
         if (typeof raw !== "boolean") continue;
         v = raw;
       } else if (typeof raw === "string" || typeof raw === "number") v = String(raw);
-      else if (Array.isArray(raw)) v = raw.join(",");
+      else if (Array.isArray(raw)) v = raw.filter((x) => typeof x === "string" || typeof x === "number").join(",");
       else continue;
       this.yaml[k] = v;
       Object.assign(o, { [k]: v });
       this.origin[k] = "yaml";
     }
+    this.base = { ...o };
 
     // GutenPress values stored in this note.
-    for (const k of NOTE_KEYS) {
-      if (!(k in note)) continue;
+    for (const k of OPTION_KEYS) {
       const v = note[k];
-      const cur = o[k];
-      if (typeof cur === "boolean" && typeof v === "boolean") (o[k] as boolean) = v;
-      else if (typeof cur === "string" && (typeof v === "string" || typeof v === "number")) (o[k] as string) = String(v);
-      else continue;
+      const text = typeof o[k] === "string" && (typeof v === "string" || typeof v === "number");
+      if (!text && !(typeof o[k] === "boolean" && typeof v === "boolean")) continue;
+      if (k === "pdfEngine" && !(PDF_ENGINES as readonly unknown[]).includes(v)) continue;
+      this.noteValues[k] = text ? String(v) : v;
+      Object.assign(o, { [k]: this.noteValues[k] });
       this.origin[k] = "note";
     }
-    if (!PDF_ENGINES.includes(o.pdfEngine)) o.pdfEngine = "auto";
 
-    this.format = s.outputFormat;
-    if (typeof note.format === "string" && (OUTPUT_FORMATS as readonly string[]).includes(note.format)) {
-      this.format = note.format as OutputFormat;
-    }
-    const folder = s.outputFolder.trim() || this.noteDir;
-    this.defaultOutput = path.join(folder, this.file.basename + "." + this.format);
-    if (typeof note.output === "string" && note.output.trim()) {
-      o.outputPath = path.isAbsolute(note.output) ? note.output : path.join(this.noteDir, note.output);
-      this.origin.outputPath = "note";
-    } else {
-      o.outputPath = this.defaultOutput;
-    }
+    const output = typeof note.output === "string" ? cleanPath(note.output) : "";
+    const isFormat = (f: unknown): f is OutputFormat => (OUTPUT_FORMATS as readonly unknown[]).includes(f);
+    // Without a stored format, the stored file name says what it is.
+    const fromName = path.extname(output).slice(1).toLowerCase();
+    this.format = isFormat(note.format) ? note.format : isFormat(fromName) ? fromName : s.outputFormat;
+    this.defaultOutput = this.suggestedOutput();
+    o.outputPath = output ? path.resolve(this.noteDir, output) : this.defaultOutput;
+    if (output) this.origin.outputPath = "note";
 
-    if (typeof note.command === "string" && note.command.trim()) this.manual = note.command;
+    if (typeof note.command === "string" && note.command.trim()) {
+      this.manual = note.command;
+      this.noteValues.command = note.command;
+    }
 
     // Embeds via Obsidian's own link resolution (finds files anywhere in the vault).
     for (const e of cache?.embeds ?? []) {
       const dest = this.app.metadataCache.getFirstLinkpathDest(getLinkpath(e.link), this.file.path);
       if (dest) this.embeds[e.link] = path.join(this.vaultBase, normalizePath(dest.path));
-      else this.unresolvedEmbeds.push(e.link);
+      else if (!isUrl(e.link)) this.unresolvedEmbeds.push(e.link);
     }
 
     this.opts = o;
+  }
+
+  /** A file from the note's YAML, relative to the note. */
+  private yamlFile(raw: string, mayBeStyleName: boolean): string {
+    const p = cleanPath(raw);
+    if (isUrl(p)) return p;
+    const abs = path.resolve(this.noteDir, p);
+    // pandoc also finds CSL styles by name in its own data folder.
+    return mayBeStyleName && !/[/\\]/.test(p) && !existsSync(abs) ? p : abs;
+  }
+
+  private suggestedOutput(): string {
+    const folder = path.resolve(this.noteDir, cleanPath(this.plugin.settings.outputFolder));
+    return path.join(folder, outputName(this.file.basename, this.format));
+  }
+
+  /**
+   * Values from the note that could start other programs and that the user has neither
+   * changed in the dialog nor allowed before.
+   */
+  private needConsent(): Array<[option: string, value: string]> {
+    const untouched = OPTION_KEYS.filter((k) => k in this.noteValues && this.opts[k] === this.noteValues[k] && this.opts[k] !== this.base[k]);
+    const list: Array<[string, string]> = riskyOptions(this.opts, untouched)
+      // A hand-edited command replaces all fields except the path to pandoc.
+      .filter((k) => this.manual === null || k === "pandocPath")
+      .map((k) => [k, String(this.opts[k])]);
+    if (this.manual !== null && this.manual === this.noteValues.command) list.push(["command", this.manual]);
+    return list.filter(([k, v]) => !this.plugin.isApproved(this.file, k, v));
   }
 
   private metadataPath(): string {
@@ -225,7 +230,7 @@ export class ExportModal extends Modal {
       return parseManualCommand(this.manual, this.inputAbs, this.opts.pandocPath, this.noteDir);
     }
     const cmd = this.command();
-    const out = this.opts.outputPath.trim();
+    const out = cleanPath(this.opts.outputPath);
     return { ...cmd, cwd: this.noteDir, output: out ? path.resolve(this.noteDir, out) : null, added: [] };
   }
 
@@ -249,8 +254,9 @@ export class ExportModal extends Modal {
       for (const f of OUTPUT_FORMATS) d.addOption(f, f);
       d.setValue(this.format).onChange((v) => {
         this.format = v as OutputFormat;
-        this.opts.outputPath = withExtension(this.opts.outputPath, this.format);
-        this.defaultOutput = withExtension(this.defaultOutput, this.format);
+        const wasDefault = this.opts.outputPath.trim() === this.defaultOutput;
+        this.defaultOutput = this.suggestedOutput();
+        this.opts.outputPath = wasDefault ? this.defaultOutput : withExtension(this.opts.outputPath, this.format);
         if (outputInput) outputInput.value = this.opts.outputPath;
         this.refresh();
       });
@@ -317,9 +323,10 @@ export class ExportModal extends Modal {
     this.commandEl.spellcheck = false;
     this.commandEl.addEventListener("input", () => {
       this.manual = this.commandEl.value;
-      this.refresh();
+      this.refreshSoon();
     });
     this.commandInfoEl = contentEl.createDiv({ cls: "gutenpress-command-info" });
+    this.consentEl = contentEl.createDiv({ cls: "gutenpress-consent" });
     this.problemsEl = contentEl.createDiv({ cls: "gutenpress-problems" });
 
     const buttons = new Setting(contentEl);
@@ -332,8 +339,12 @@ export class ExportModal extends Modal {
     });
     buttons.addButton((b) =>
       b.setButtonText(t("copyCommand")).onClick(async () => {
-        await navigator.clipboard.writeText(this.shellCommandForCopy());
-        new Notice(t("commandCopied"));
+        try {
+          await navigator.clipboard.writeText(this.shellCommandForCopy());
+          new Notice(t("commandCopied"));
+        } catch (e) {
+          this.fail(e);
+        }
       })
     );
     buttons.addButton((b) => b.setButtonText(t("saveToNote")).onClick(() => void this.saveToNote()));
@@ -354,6 +365,7 @@ export class ExportModal extends Modal {
     this.resultEl = contentEl.createDiv();
     this.logEl = contentEl.createEl("pre", { cls: "gutenpress-log" });
     this.logEl.hide();
+    this.log = new LogView(this.logEl, t("logTrimmed"));
 
     this.scope.register(["Mod"], "Enter", () => {
       void this.run();
@@ -364,6 +376,7 @@ export class ExportModal extends Modal {
   }
 
   onClose() {
+    this.refreshSoon.cancel();
     this.running?.cancel();
     this.contentEl.empty();
   }
@@ -382,7 +395,7 @@ export class ExportModal extends Modal {
     const row = new Setting(this.contentEl).setName(fieldName(f.key)).setDesc(this.badge(f.key) + " · " + fieldDesc(f.key));
     addControl(row, f, this.opts[f.key], (v) => {
       Object.assign(this.opts, { [f.key]: v });
-      this.refresh();
+      this.refreshSoon();
     });
     this.rows.push([f.key, row]);
   }
@@ -399,7 +412,7 @@ export class ExportModal extends Modal {
       .addText((tc) => {
         tc.setValue(String(this.opts[field])).onChange((v) => {
           (this.opts[field] as string) = v;
-          this.refresh();
+          this.refreshSoon();
         });
         tc.inputEl.addClass("gutenpress-wide");
         capture?.(tc.inputEl);
@@ -413,7 +426,7 @@ export class ExportModal extends Modal {
       .addTextArea((ta) => {
         ta.setValue(String(this.opts[field])).onChange((v) => {
           (this.opts[field] as string) = v;
-          this.refresh();
+          this.refreshSoon();
         });
         ta.inputEl.rows = 2;
         ta.inputEl.addClass("gutenpress-mono");
@@ -427,7 +440,7 @@ export class ExportModal extends Modal {
       .addToggle((tg) =>
         tg.setValue(Boolean(this.opts[field])).onChange((v) => {
           (this.opts[field] as boolean) = v;
-          this.refresh();
+          this.refreshSoon();
         })
       );
   }
@@ -436,17 +449,33 @@ export class ExportModal extends Modal {
     if (this.manual !== null) return this.manual;
     const cmd = this.command();
     const meta = this.metadataContent();
-    const lines: string[] = [];
-    if (meta) {
-      // Makes the copied command reproducible outside Obsidian.
-      lines.push(`mkdir -p ${JSON.stringify(path.dirname(this.metadataPath()))}`);
-      lines.push(`cat > ${JSON.stringify(this.metadataPath())} <<'GUTENPRESS_META'\n${meta}GUTENPRESS_META`);
-    }
-    lines.push(toShellCommand(cmd, this.noteDir));
-    return lines.join("\n");
+    const command = toShellCommand(cmd, this.noteDir);
+    if (!meta) return command;
+    // Makes the copied command reproducible outside Obsidian. Windows shells have no
+    // here-documents, so there the file itself is written.
+    if (process.platform !== "win32") return metadataShellLines(this.metadataPath(), meta) + command;
+    this.writeMetadata(meta);
+    return command;
   }
 
-  private refresh() {
+  private writeMetadata(content: string) {
+    mkdirSync(path.dirname(this.metadataPath()), { recursive: true });
+    writeFileSync(this.metadataPath(), content, "utf8");
+  }
+
+  private fail(e: unknown) {
+    console.error("GutenPress", e);
+    this.setStatus(t("unexpected", e instanceof Error ? e.message : String(e)), true);
+  }
+
+  private setStatus(text: string, error = false) {
+    this.statusEl.setText(text);
+    this.statusEl.toggleClass("is-error", error);
+  }
+
+  /** Brings the dialog up to date and returns what would run now. */
+  private refresh(): ManualCommand {
+    this.refreshSoon.cancel();
     const target = this.opts.outputPath;
     for (const [field, row] of this.rows) row.settingEl.toggle(applies(field, target));
     for (const [heading, fields] of this.sections) heading.toggle(fields.some((f) => applies(f, target)));
@@ -464,106 +493,144 @@ export class ExportModal extends Modal {
     this.problemsEl.empty();
     for (const p of cmd.problems) this.problemsEl.createDiv({ text: "⚠ " + problemText(p) });
 
+    const consent = this.needConsent();
+    this.consentEl.empty();
+    if (consent.length > 0) {
+      this.consentEl.createDiv({ text: t("consentText") });
+      this.consentEl.createEl("pre", { text: consent.map(([k, v]) => `${k}: ${v}`).join("\n") });
+      new Setting(this.consentEl).addButton((b) =>
+        b.setButtonText(t("consentAllow")).onClick(async () => {
+          await this.plugin.approve(this.file, consent);
+          this.refresh();
+        })
+      );
+    }
+
     const out = cmd.output;
     const exists = out !== null && existsSync(out);
+    this.warnedOutput = exists ? out : null;
     this.overwriteEl.setText(exists ? t("overwriteWarning", path.basename(out)) : "");
     this.overwriteEl.toggleClass("is-active", exists);
-    if (!this.running) {
+    if (!this.busy) {
       this.runBtn.setText(exists ? t("overwriteExport") : t("export"));
       this.runBtn.toggleClass("mod-warning", exists);
       this.runBtn.toggleClass("mod-cta", !exists);
-      this.runBtn.disabled = cmd.problems.length > 0;
+      this.runBtn.disabled = cmd.problems.length > 0 || consent.length > 0;
     }
+    return cmd;
   }
 
   // ---------------------------------------------------------------- actions
 
   private async saveToNote() {
-    const s = this.plugin.settings as unknown as Record<string, unknown>;
     const diff: Record<string, unknown> = {};
-    for (const k of NOTE_KEYS) {
-      const fromYaml = this.yaml[k as keyof YamlValues];
-      if (fromYaml !== undefined) {
-        if (this.opts[k] !== fromYaml) diff[k] = this.opts[k];
-        continue;
-      }
-      if (this.origin[k] === "yaml") continue; // stays in the note's pandoc field
-      if (this.opts[k] !== s[k]) diff[k] = this.opts[k];
-    }
+    for (const k of OPTION_KEYS) if (this.opts[k] !== this.base[k]) diff[k] = this.opts[k];
     if (this.format !== this.plugin.settings.outputFormat) diff.format = this.format;
-    if (this.opts.outputPath.trim() !== this.defaultOutput) {
-      const rel = path.relative(this.noteDir, this.opts.outputPath.trim());
-      diff.output = rel.startsWith("..") || path.isAbsolute(rel) ? this.opts.outputPath.trim() : rel;
+    const typed = cleanPath(this.opts.outputPath);
+    if (typed && path.resolve(this.noteDir, typed) !== this.defaultOutput) {
+      const rel = path.relative(this.noteDir, typed);
+      diff.output = !path.isAbsolute(typed) || rel.startsWith("..") || path.isAbsolute(rel) ? typed : rel;
     }
     if (this.manual !== null) diff.command = this.manual;
-    await this.app.fileManager.processFrontMatter(this.file, (fm: Record<string, unknown>) => {
-      if (Object.keys(diff).length === 0) delete fm.gutenpress;
-      else fm.gutenpress = diff;
-    });
+
+    const undecided = this.needConsent().length > 0;
+    try {
+      await this.app.fileManager.processFrontMatter(this.file, (fm: Record<string, unknown>) => {
+        if (Object.keys(diff).length === 0) delete fm.gutenpress;
+        else fm.gutenpress = diff;
+      });
+      this.noteValues = diff;
+      // Values the user entered here need no further question, unless one is still open.
+      if (!undecided) await this.plugin.approve(this.file, this.needConsent());
+    } catch (e) {
+      this.fail(e); // e.g. invalid YAML in the note
+      return;
+    }
+    this.refresh();
     const keys = Object.keys(diff).map((k) => (k === "command" ? t("savedCommand") : k));
     new Notice(keys.length === 0 ? t("savedNone") : t("savedKeys", keys.join(", ")));
   }
 
   private async run() {
-    if (this.running) return;
-    const cmd = this.effective();
-    if (cmd.problems.length > 0) return;
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      await this.export();
+    } catch (e) {
+      this.fail(e);
+    } finally {
+      this.busy = false;
+      this.running = null;
+      this.cancelBtn.hide();
+      this.refresh();
+    }
+  }
+
+  private async export() {
+    const warned = this.warnedOutput;
+    const cmd = this.refresh();
+    if (cmd.problems.length > 0 || this.needConsent().length > 0) return;
 
     const out = cmd.output;
-    this.statusEl.removeClass("is-error");
-    if (out !== null && !existsSync(path.dirname(out))) {
-      this.statusEl.setText(t("outputDirMissing", path.dirname(out)));
-      this.statusEl.addClass("is-error");
+    if (out !== null && this.warnedOutput !== null && this.warnedOutput !== warned) {
+      // The file appeared after the last look: show the warning before overwriting.
+      this.setStatus(t("overwriteWarning", path.basename(out)), true);
+      return;
+    }
+    if (out !== null && !isDirectory(path.dirname(out))) {
+      this.setStatus(t("outputDirMissing", path.dirname(out)), true);
       return;
     }
     if (!this.plugin.ensureHelpers()) {
-      this.statusEl.setText(t("helpersMissing"));
-      this.statusEl.addClass("is-error");
+      this.setStatus(t("helpersMissing"), true);
       return;
     }
     const meta = this.metadataContent();
-    if (meta) {
-      mkdirSync(path.dirname(this.metadataPath()), { recursive: true });
-      writeFileSync(this.metadataPath(), meta, "utf8");
-    }
+    if (meta) this.writeMetadata(meta);
 
-    this.logEl.empty();
-    this.logEl.show();
-    this.resultEl.empty();
-    this.logEl.createSpan({ cls: "gutenpress-log-cmd", text: "$ " + toShellCommand(cmd, cmd.cwd) + "\n\n" });
-    this.statusEl.setText(t("running"));
     this.runBtn.disabled = true;
     this.runBtn.setText(t("runningButton"));
+    await this.plugin.saveOpenEditors(this.file);
+    if (!this.contentEl.isConnected) return; // closed in the meantime
+
+    this.log.clear();
+    this.logEl.show();
+    this.resultEl.empty();
+    this.log.append("$ " + toShellCommand(cmd, cmd.cwd) + "\n\n", "gutenpress-log-cmd");
+    this.setStatus(t("running"));
     this.cancelBtn.show();
 
     let gotOutput = false;
     this.running = runPandoc(cmd.executable, cmd.args, cmd.cwd, (chunk, stream) => {
       gotOutput = true;
-      this.logEl.createSpan({ text: chunk, cls: stream === "stderr" ? "gutenpress-log-err" : "" });
-      this.logEl.scrollTop = this.logEl.scrollHeight;
+      this.log.append(chunk, stream === "stderr" ? "gutenpress-log-err" : "");
     });
     const r = await this.running.done;
-    this.running = null;
-    this.cancelBtn.hide();
 
     const secs = (r.ms / 1000).toFixed(1);
-    const failed = !r.cancelled && (r.launchError !== null || r.exitCode !== 0);
     if (r.launchError) {
-      this.statusEl.setText(t("launchFailed", r.launchError));
+      this.setStatus(t("launchFailed", r.launchError), true);
     } else if (r.cancelled) {
-      this.statusEl.setText(t("cancelledAfter", secs));
+      this.setStatus(t("cancelledAfter", secs));
     } else if (r.exitCode === 0) {
-      this.statusEl.setText(t("doneIn", secs, out ?? "stdout"));
+      this.setStatus(t("doneIn", secs, out ?? "stdout"));
       if (out !== null) {
-        new Setting(this.resultEl)
-          .addButton((b) => b.setButtonText(t("open")).onClick(() => this.plugin.openPath(out)))
-          .addButton((b) => b.setButtonText(t("reveal")).onClick(() => this.plugin.revealPath(out)));
+        const row = new Setting(this.resultEl);
+        if (canOpen(out)) row.addButton((b) => b.setButtonText(t("open")).onClick(() => this.plugin.openPath(out)));
+        row.addButton((b) => b.setButtonText(t("reveal")).onClick(() => this.plugin.revealPath(out)));
       }
-      if (!gotOutput) this.logEl.createSpan({ text: t("noOutput") });
+      if (!gotOutput) this.log.append(t("noOutput"));
     } else {
-      this.statusEl.setText(t("failedExit", String(r.exitCode ?? r.signal), secs));
+      this.setStatus(t("failedExit", String(r.exitCode ?? r.signal), secs), true);
     }
-    this.statusEl.toggleClass("is-error", failed);
-    this.refresh();
+    this.log.flush();
+  }
+}
+
+function isDirectory(p: string): boolean {
+  try {
+    return statSync(p).isDirectory();
+  } catch {
+    return false;
   }
 }

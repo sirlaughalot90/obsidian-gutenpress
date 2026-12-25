@@ -2,7 +2,7 @@ import { App, PluginSettingTab, Setting } from "obsidian";
 import type GutenPressPlugin from "./main";
 import { t } from "./i18n";
 import { ADVANCED, CITATION, FORMAT, LATE_FILTERS, PAGE, PROCESSING, STRUCTURE, addControl, fieldDesc, fieldName, type Field } from "./fields";
-import { OUTPUT_FORMATS, PDF_ENGINES, findExecutable, type OutputFormat, type PdfEngine } from "./pipeline";
+import { OUTPUT_FORMATS, PDF_ENGINES, findExecutable, type ExportOptions, type OutputFormat, type PdfEngine } from "./pipeline";
 
 /** Default input format. -pandoc_title_block: a note that starts with a %%comment%% line
  *  would otherwise get that line as its document title. */
@@ -10,54 +10,18 @@ export const INPUT_FORMAT = "markdown+wikilinks_title_after_pipe+mark-pandoc_tit
 /** Earlier defaults, replaced by INPUT_FORMAT when found unchanged in the saved settings. */
 export const OLD_INPUT_FORMATS = ["markdown+wikilinks_title_after_pipe+mark"];
 
-/** Global defaults. Notes can override them in the frontmatter key `gutenpress`. */
-export interface GutenPressSettings {
-  /** Empty = auto-detect. */
-  pandocPath: string;
-  inputFormat: string;
+/** Global defaults. Notes can override the options in the frontmatter key `gutenpress`. */
+export interface GutenPressSettings extends Omit<ExportOptions, "outputPath"> {
   outputFormat: OutputFormat;
   /** Empty = the note's folder. Otherwise an absolute path. */
   outputFolder: string;
-  pdfEngine: PdfEngine;
-  obsidianSyntax: boolean;
-  latexAltCompat: boolean;
-  crossRefEnabled: boolean;
-  /** Empty = auto-detect. */
-  crossRefPath: string;
-  citeproc: boolean;
-  bibliography: string;
-  csl: string;
-  referenceSectionTitle: string;
-  filters: string;
-  filtersAfterCiteproc: string;
-  extraArgs: string;
-  toc: boolean;
-  tocDepth: string;
-  numberSections: boolean;
-  topLevelDivision: string;
-  papersize: string;
-  geometry: string;
-  fontsize: string;
-  documentclass: string;
-  linestretch: string;
-  lang: string;
-  colorlinks: boolean;
-  latexPackages: string;
-  linkCitations: boolean;
-  referenceDoc: string;
-  embedResources: boolean;
-  css: string;
-  template: string;
-  defaultsFile: string;
-  resourcePath: string;
-  verbose: boolean;
+  /** Fingerprints of note values that may start programs and that the user has allowed. */
+  approved: string[];
 }
 
-export const DEFAULT_SETTINGS: GutenPressSettings = {
+const DEFAULT_OPTIONS: Omit<ExportOptions, "outputPath"> = {
   pandocPath: "",
   inputFormat: INPUT_FORMAT,
-  outputFormat: "pdf",
-  outputFolder: "",
   pdfEngine: "auto",
   obsidianSyntax: true,
   latexAltCompat: false,
@@ -92,6 +56,16 @@ export const DEFAULT_SETTINGS: GutenPressSettings = {
   verbose: false,
 };
 
+/** Every option that has a default here and may be stored in a note. */
+export const OPTION_KEYS = Object.keys(DEFAULT_OPTIONS) as Array<keyof typeof DEFAULT_OPTIONS>;
+
+export const DEFAULT_SETTINGS: GutenPressSettings = {
+  ...DEFAULT_OPTIONS,
+  outputFormat: "pdf",
+  outputFolder: "",
+  approved: [],
+};
+
 export class GutenPressSettingTab extends PluginSettingTab {
   constructor(
     app: App,
@@ -104,7 +78,7 @@ export class GutenPressSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
     const s = this.plugin.settings;
-    const save = () => void this.plugin.saveSettings();
+    const save = () => this.plugin.saveSoon();
 
     containerEl.createEl("p", { text: t("settingsIntro"), cls: "setting-item-description" });
 
@@ -175,13 +149,18 @@ export class GutenPressSettingTab extends PluginSettingTab {
     this.text(t("extraArgsName"), t("extraArgsDesc"), s.extraArgs, (v) => ((s.extraArgs = v), save()));
   }
 
+  hide(): void {
+    this.plugin.saveSoon.run();
+    super.hide();
+  }
+
   private fields(list: Field[]) {
     const s = this.plugin.settings;
     for (const f of list) {
       const row = new Setting(this.containerEl).setName(fieldName(f.key)).setDesc(fieldDesc(f.key));
       addControl(row, f, s[f.key], (v) => {
         Object.assign(s, { [f.key]: v });
-        void this.plugin.saveSettings();
+        this.plugin.saveSoon();
       });
     }
   }

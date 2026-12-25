@@ -92,6 +92,11 @@ const en = {
   doneIn: "Done in {0} s: {1}",
   failedExit: "Error: pandoc exited with code {0} after {1} s. See log for details.",
   launchFailed: "Error: could not start pandoc: {0}",
+  unexpected: "Error: {0}",
+  logTrimmed: "[… earlier output removed]",
+  consentText:
+    "This note sets values that can start other programs or load code. Allow them only if you know where the note comes from:",
+  consentAllow: "Allow for this note",
   open: "Open",
   reveal: "Show in system explorer",
   noOutput: "(no output from pandoc)",
@@ -147,6 +152,7 @@ const en = {
   // problems
   "problem:pandoc-missing": "Pandoc not found ({0}). See https://pandoc.org/installing.html",
   "problem:output-missing": "No output file set.",
+  "problem:output-is-note": "The output file is the note itself; the export would overwrite it. Choose another name: {0}",
   "problem:engine-missing": "No PDF engine found ({0}). Install e.g. tectonic, TeX Live or MiKTeX.",
   "problem:crossref-missing": "Pandoc-crossref not found.",
   "problem:file-missing": "File not found: {0}",
@@ -243,6 +249,11 @@ const de: Record<Key, string> = {
   doneIn: "Fertig in {0} s: {1}",
   failedExit: "Fehler: pandoc endete mit Exit-Code {0} nach {1} s. Details im Log.",
   launchFailed: "Fehler: pandoc konnte nicht gestartet werden: {0}",
+  unexpected: "Fehler: {0}",
+  logTrimmed: "[… frühere Ausgabe entfernt]",
+  consentText:
+    "Diese Notiz setzt Werte, die andere Programme starten oder Code laden können. Erlaube sie nur, wenn du weißt, woher die Notiz stammt:",
+  consentAllow: "Für diese Notiz erlauben",
   open: "Öffnen",
   reveal: "Im Dateimanager zeigen",
   noOutput: "(keine Ausgabe von pandoc)",
@@ -297,6 +308,7 @@ const de: Record<Key, string> = {
 
   "problem:pandoc-missing": "Pandoc nicht gefunden ({0}). Siehe https://pandoc.org/installing.html",
   "problem:output-missing": "Keine Ausgabedatei gesetzt.",
+  "problem:output-is-note": "Die Ausgabedatei ist die Notiz selbst; der Export würde sie überschreiben. Wähle einen anderen Namen: {0}",
   "problem:engine-missing": "Keine PDF-Engine gefunden ({0}). Z. B. tectonic, TeX Live oder MiKTeX installieren.",
   "problem:crossref-missing": "Pandoc-crossref nicht gefunden.",
   "problem:file-missing": "Datei nicht gefunden: {0}",

@@ -22,7 +22,11 @@ exact pandoc command** that will be executed.
 - **Checks before the run.** Missing bibliography or CSL file, no PDF engine, unresolved
   embeds, missing pandoc-crossref: all reported in the dialog instead of as a pandoc error.
 - **Overwrite warning.** If the output file exists, the button says *Overwrite and export*.
-- **Live log and cancel.** pandoc's output streams into the dialog while it runs.
+- **Live log and cancel.** pandoc's output streams into the dialog while it runs. Cancelling
+  also stops the PDF engine.
+- **Consent for foreign notes.** If a note's `gutenpress` key sets something that can start
+  programs or load code (filters, path to pandoc, a stored command …), the dialog lists it and
+  exports only after you allow it, once per value and folder.
 - **Per-note settings.** *Save to note* stores the differences from your defaults in the
   frontmatter key `gutenpress`, so a manuscript exports the same way every time:
 
@@ -54,9 +58,10 @@ changed.
 
 | Obsidian | becomes |
 |---|---|
-| `%%comment%%`, also across paragraphs | removed **before** citeproc runs, so citations inside comments do not end up in the bibliography |
+| `%%comment%%`, also across paragraphs, in formatted text and footnotes | removed **before** citeproc runs, so citations inside comments do not end up in the bibliography |
 | `[[Note\|Alias]]` | the display text |
 | `![[image.png\|300]]`, `![[image.png\|Caption]]` | an image with width or caption; the path is resolved with Obsidian's own link resolution, wherever the image lives in the vault |
+| `![](image.png)` | the path is resolved the same way |
 | `![[Other note]]`, embedded PDFs | **not** transcluded; replaced by a visible placeholder |
 | `> [!note] Title` callouts | a block quote with a bold title |
 | `^block-id` | removed |
@@ -67,7 +72,7 @@ Switch the filter off in the dialog to export plain pandoc Markdown.
 ## Requirements
 
 - Obsidian desktop (macOS, Windows, Linux). The plugin does not work on mobile.
-- [pandoc](https://pandoc.org/installing.html) 3.1 or later (tested with 3.11).
+- [pandoc](https://pandoc.org/installing.html) 3.1.7 or later (tested with 3.1.7, 3.6.4 and 3.11).
 - For PDF: a PDF engine such as [tectonic](https://tectonic-typesetting.github.io), TeX Live,
   MacTeX or MiKTeX.
 - Optional: [pandoc-crossref](https://github.com/lierdakil/pandoc-crossref).
@@ -115,7 +120,8 @@ Release: `npm version <x.y.z>` updates `manifest.json` and `versions.json`; push
 | `src/pipeline.ts` | Pure logic that builds the pandoc arguments; no Obsidian dependency |
 | `src/modal.ts` | Export dialog |
 | `src/fields.ts` | The option switches shared by dialog and settings |
-| `src/runner.ts` | Starts pandoc without a shell and streams its output |
+| `src/runner.ts` | Starts pandoc without a shell, streams its output, cancels it |
+| `src/log.ts` | Draws the live log |
 | `src/settings.ts` | Settings tab |
 | `src/i18n.ts` | English and German strings |
 | `assets/obsidian-syntax.lua` | Lua filter for Obsidian syntax |

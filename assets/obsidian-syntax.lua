@@ -10,14 +10,15 @@ Expects the input format  markdown+wikilinks_title_after_pipe+mark-pandoc_title_
 (Without -pandoc_title_block, a %%comment%% in the very first line becomes the title.)
 
 What happens, in this order:
-  1. comments   %%comment%% (inline and across several paragraphs) is removed before
-                citeproc and pandoc-crossref see the text.
-  2. blockids   ^block-id at the end of a paragraph is removed.
+  1. comments   %%comment%% (inline, in bold text or footnotes, and across several
+                paragraphs) is removed before citeproc and pandoc-crossref see the text.
+  2. blockids   ^block-id at the end of a paragraph or list item is removed.
   3. callouts   > [!note] Title  ->  block quote with a bold title.
   4. embeds     ![[image.png|300]]  ->  image with the resolved path (width 300px).
                 Paths come from the metadata field 'gutenpress-embeds', which the plugin
                 fills using Obsidian's own link resolution. Embedded notes/PDFs are NOT
-                transcluded but replaced by a visible placeholder.
+                transcluded but replaced by a visible placeholder. The path of ordinary
+                images ![](image.png) is resolved the same way.
   5. wikilinks  [[Note|Alias]]  ->  just the display text (no link to nowhere).
 
 Every change is reported in the GutenPress log (stderr, prefix [obsidian-syntax]).
@@ -42,6 +43,11 @@ end
 
 local function warn(msg)
   io.stderr:write("[obsidian-syntax] " .. msg .. "\n")
+end
+
+-- pandoc 3.6.3 and later mark wikilinks with a class, earlier versions with a title.
+local function is_wikilink(el)
+  return el.classes:includes("wikilink") or el.title == "wikilink"
 end
 
 local function is_blank(inlines)
@@ -73,6 +79,15 @@ end
 ---------------------------------------------------------------------------
 -- 1. Comments
 ---------------------------------------------------------------------------
+-- 'state.inside' says whether the current position is inside a comment.
+local strip_comments_in_blocks
+
+-- Formatting that contains text of its own: a comment may start or end inside it.
+local INLINE_CONTAINER = {
+  Emph = true, Strong = true, Underline = true, Strikeout = true, Superscript = true,
+  Subscript = true, SmallCaps = true, Quoted = true, Span = true, Link = true,
+}
+
 local function strip_comment_inlines(inlines, state)
   local out = pandoc.List()
   for _, el in ipairs(inlines) do
@@ -89,55 +104,61 @@ local function strip_comment_inlines(inlines, state)
         state.inside = not state.inside
         pos = i + 2
       end
+    elseif INLINE_CONTAINER[el.t] and #el.content > 0 then
+      el.content = strip_comment_inlines(el.content, state)
+      if #el.content > 0 then out:insert(el) end
     elseif not state.inside then
+      if el.t == "Note" then el.content = strip_comments_in_blocks(el.content) end
       out:insert(el)
     end
   end
   return tidy(out)
 end
 
-local strip_comments_in_blocks
-
 -- Lists, quotes and divs: their blocks are handled like the document, so a comment may
--- span several paragraphs there too. Each list item and each quote is its own scope.
-local function strip_comments_nested(b)
+-- span several paragraphs there too. Each list item and each quote is its own scope, unless
+-- a comment is already open: then it may end in here (pandoc reads a closing %% directly
+-- below a list as part of the last item).
+local function strip_comments_nested(b, state)
+  local function scope() return state.inside and state or nil end
   if b.t == "BlockQuote" or b.t == "Div" then
-    b.content = strip_comments_in_blocks(b.content, { inside = false })
+    b.content = strip_comments_in_blocks(b.content, scope())
+    return #b.content > 0 and b or nil
   elseif b.t == "BulletList" or b.t == "OrderedList" then
     local items = pandoc.List()
     for _, item in ipairs(b.content) do
-      items:insert(strip_comments_in_blocks(item, { inside = false }))
+      local was_inside = state.inside
+      local kept = strip_comments_in_blocks(item, scope())
+      if #kept > 0 or not was_inside then items:insert(kept) end
     end
     b.content = items
-  else
-    -- Other containers (tables, definition lists, figures): comments within one paragraph.
-    local function local_strip(p)
-      p.content = strip_comment_inlines(p.content, { inside = false })
-      return p
-    end
-    b = b:walk({ Para = local_strip, Plain = local_strip })
+    return #items > 0 and b or nil
+  elseif state.inside then
+    return nil -- lies entirely inside the comment
   end
-  return b
+  -- Other containers (tables, definition lists, figures): comments within one paragraph.
+  local function local_strip(p)
+    p.content = strip_comment_inlines(p.content, { inside = false })
+    return p
+  end
+  return b:walk({ Para = local_strip, Plain = local_strip })
 end
 
-strip_comments_in_blocks = function(blocks, state)
+-- Without 'shared' the blocks are a scope of their own.
+strip_comments_in_blocks = function(blocks, shared)
+  local state = shared or { inside = false }
   local out = pandoc.List()
   for _, b in ipairs(blocks) do
     if b.t == "Para" or b.t == "Plain" or b.t == "Header" then
-      local was_inside = state.inside
+      local was_empty = not state.inside and is_blank(b.content)
       b.content = strip_comment_inlines(b.content, state)
-      if not is_blank(b.content) then
-        out:insert(b)
-      elseif not was_inside and not state.inside then
-        out:insert(b) -- was empty before, not our doing
-      end
-    elseif state.inside then
-      -- Block lies entirely inside a multi-paragraph comment: drop it.
+      if was_empty or not is_blank(b.content) then out:insert(b) end
     else
-      out:insert(strip_comments_nested(b))
+      local kept = strip_comments_nested(b, state)
+      if kept then out:insert(kept) end
     end
   end
-  if state.inside then
+  if state.inside and not shared then
     warn("Unclosed %% comment: everything after the last %% was removed. Please check!")
   end
   return out
@@ -146,17 +167,19 @@ end
 ---------------------------------------------------------------------------
 -- 2. Block IDs
 ---------------------------------------------------------------------------
-local blockid_filter = {
-  Para = function(p)
-    local last = p.content[#p.content]
-    if last and last.t == "Str" and last.text:match("^%^[%w%-]+$") then
-      p.content:remove(#p.content)
-      p.content = tidy(p.content)
-      count("blockids")
-      return p
-    end
-  end,
-}
+local function strip_blockid(p)
+  local last = p.content[#p.content]
+  if last and last.t == "Str" and last.text:match("^%^[%w%-]+$") then
+    p.content:remove(#p.content)
+    p.content = tidy(p.content)
+    count("blockids")
+    -- An ID on a line of its own (after a table or list) leaves nothing behind.
+    if #p.content == 0 then return {} end
+    return p
+  end
+end
+
+local blockid_filter = { Para = strip_blockid, Plain = strip_blockid }
 
 ---------------------------------------------------------------------------
 -- 3. Callouts
@@ -167,7 +190,7 @@ local callout_filter = {
     if not first or first.t ~= "Para" then return nil end
     local marker = first.content[1]
     if not marker or marker.t ~= "Str" then return nil end
-    local kind = marker.text:match("^%[!([%w%-]+)%][%+%-]?$")
+    local kind = marker.text:match("^%[!([^%]|]+)[^%]]*%][%+%-]?$") -- [!note], [!note]-, [!note|wide]
     if not kind then return nil end
 
     -- Title = rest of the first line, body = everything after the first line break.
@@ -241,7 +264,8 @@ local function embed_placeholder(target)
 end
 
 local function convert_embed_image(img)
-  local target = img.src
+  -- In a table the pipe is written as \|, and pandoc leaves the backslash in the target.
+  local target = img.src:gsub("\\$", "")
   local alias = stringify(img.caption)
   local caption, width = parse_alias(alias, target)
   local abs, name = resolve(target)
@@ -255,6 +279,7 @@ local function convert_embed_image(img)
   end
   img.src = abs
   img.classes = img.classes:filter(function(c) return c ~= "wikilink" end)
+  if img.title == "wikilink" then img.title = "" end
   img.caption = caption ~= "" and pandoc.List({ pandoc.Str(caption) }) or pandoc.List()
   if width then img.attributes.width = width end
   count("embeds")
@@ -270,7 +295,7 @@ local embed_figure_filter = {
     local plain = fig.content[1]
     if #fig.content ~= 1 or not plain or plain.t ~= "Plain" or #plain.content ~= 1 then return nil end
     local img = plain.content[1]
-    if img.t ~= "Image" or not img.classes:includes("wikilink") then return nil end
+    if img.t ~= "Image" or not is_wikilink(img) then return nil end
     local converted, caption = convert_embed_image(img)
     if converted.t ~= "Image" then
       return pandoc.Para({ converted })
@@ -286,9 +311,14 @@ local embed_figure_filter = {
 
 local embed_inline_filter = {
   Image = function(img)
-    if not img.classes:includes("wikilink") then return nil end
-    local converted = convert_embed_image(img)
-    return converted
+    if is_wikilink(img) then return (convert_embed_image(img)) end
+    -- ![](image.png): Obsidian finds the file anywhere in the vault, pandoc would not.
+    local decoded = img.src:gsub("%%(%x%x)", function(hex) return string.char(tonumber(hex, 16)) end)
+    local abs = embeds[img.src] or embeds[decoded]
+    if abs then
+      img.src = abs
+      return img
+    end
   end,
 }
 
@@ -297,7 +327,7 @@ local embed_inline_filter = {
 ---------------------------------------------------------------------------
 local wikilink_filter = {
   Link = function(link)
-    if not link.classes:includes("wikilink") then return nil end
+    if not is_wikilink(link) then return nil end
     count("wikilinks")
     local text = stringify(link.content)
     if text == link.target and text:find("#", 1, true) then
@@ -313,7 +343,7 @@ local wikilink_filter = {
 ---------------------------------------------------------------------------
 function Pandoc(doc)
   doc.meta = load_embeds(doc.meta)
-  if RULES.comments then doc.blocks = strip_comments_in_blocks(doc.blocks, { inside = false }) end
+  if RULES.comments then doc.blocks = strip_comments_in_blocks(doc.blocks) end
   if RULES.blockids then doc = doc:walk(blockid_filter) end
   if RULES.callouts then doc = doc:walk(callout_filter) end
   if RULES.embeds then
